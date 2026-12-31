@@ -248,7 +248,9 @@ func TestMultiFilterStartsOnRequestedAdapters(t *testing.T) {
 		closeInTime(t, filter)
 		d.expectModes(t, 0, 0, 0)
 		if test.configured != "" {
-			filter.UnfilterNetworkAdapter(test.configured)
+			if err := filter.UnfilterNetworkAdapter(test.configured); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if got := filter.GetFilteredAdapters(); len(got) != 0 {
 			t.Errorf("%v is still filtered", got)
@@ -289,11 +291,82 @@ func TestMultiFilterReportsFailedStart(t *testing.T) {
 	closeInTime(t, filter)
 
 	d.setAdapters()
-	filter.UnfilterNetworkAdapter("adapter1")
+	if err := filter.UnfilterNetworkAdapter("adapter1"); err != nil {
+		t.Fatal(err)
+	}
 	if err := filter.Reconfigure(); err != nil {
 		t.Fatal(err)
 	}
 	fail("no adapters")
+}
+
+func TestMultiFilterRetriesFailedCleanup(t *testing.T) {
+	for _, code := range []uint32{A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.IOCTL_NDISRD_SET_EVENT} {
+		for name, retry := range map[string]func(*QueuedMultiInterfacePacketFilter) error{
+			"unfilter": func(f *QueuedMultiInterfacePacketFilter) error { return f.UnfilterNetworkAdapter("adapter1") },
+			"update":   func(f *QueuedMultiInterfacePacketFilter) error { return f.UpdateAdaptersFilterState() },
+			"close":    func(f *QueuedMultiInterfacePacketFilter) error { return f.Close() },
+		} {
+			d := newFakeDriver(t, "adapter0", "adapter1")
+			filter := newMultiFilter(t, d)
+			if err := filter.StartFilter(0, 1); err != nil {
+				t.Fatal(err)
+			}
+			restored := func() bool { return d.mode(A.Handle{'1'}) == 0 && d.event(A.Handle{'1'}) == 0 }
+
+			d.fail(code, A.Handle{'1'})
+			if filter.UnfilterNetworkAdapter("adapter1") == nil || retry(filter) == nil || restored() {
+				t.Errorf("%s, %#x: failure was not reported", name, code)
+			}
+			if filter.GetFilterState() == FilterStateRunning {
+				d.expectModes(t, tunnelMode)
+			}
+			d.fail(0, A.Handle{})
+			if err := retry(filter); err != nil || !restored() {
+				t.Errorf("%s, %#x: adapter was not restored: %v", name, code, err)
+			}
+			_ = filter.Close()
+			d.expectModes(t, 0, 0)
+			if filter.Close() != errNotRunning {
+				t.Errorf("%s, %#x: stopped filter was closed", name, code)
+			}
+		}
+	}
+}
+
+func TestMultiFilterRestartsAfterFailedClose(t *testing.T) {
+	d := newFakeDriver(t, "adapter0", "adapter1")
+	filter := newMultiFilter(t, d)
+	if err := filter.StartFilter(0); err != nil {
+		t.Fatal(err)
+	}
+	d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, testAdapter)
+	if filter.Close() == nil || filter.GetFilterState() != FilterStateStopped {
+		t.Error("failure was not reported")
+	}
+	if filter.StartFilter(1) == nil {
+		t.Error("filter was started although another adapter is still blocked")
+	}
+	d.fail(0, A.Handle{})
+	if err := filter.StartFilter(1); err != nil {
+		t.Fatal(err)
+	}
+	d.expectModes(t, 0, tunnelMode)
+
+	// An adapter that is gone cannot be restored, which is no error unless it comes back.
+	d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.Handle{'1'})
+	d.setAdapters("adapter0")
+	if err := filter.adapterEvent.Signal(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the adapter list is updated", func() bool { return len(filter.GetInterfaceList()) == 1 })
+	closeInTime(t, filter)
+	d.fail(0, A.Handle{})
+	d.setAdapters("adapter0", "adapter1")
+	if err := filter.adapterEvent.Signal(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the adapter is restored", func() bool { return d.mode(A.Handle{'1'}) == 0 })
 }
 
 func TestMultiFilterLeavesOtherAdaptersAlone(t *testing.T) {
