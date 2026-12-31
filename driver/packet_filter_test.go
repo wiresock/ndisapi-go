@@ -319,11 +319,12 @@ func TestMultiFilterReportsFailedStart(t *testing.T) {
 	}
 	d.expectModes(t, tunnelMode, 0)
 	closeInTime(t, filter)
+	if err := filter.StartFilter(0); err != nil {
+		t.Fatalf("the refused adapter prevents a restart: %v", err)
+	}
+	closeInTime(t, filter)
 
 	d.setAdapters()
-	if err := filter.UnfilterNetworkAdapter("adapter1"); err != nil {
-		t.Fatal(err)
-	}
 	if err := filter.Reconfigure(); err != nil {
 		t.Fatal(err)
 	}

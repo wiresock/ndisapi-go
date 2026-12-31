@@ -288,15 +288,25 @@ func (f *QueuedMultiInterfacePacketFilter) onNetworkAdapterChange() {
 
 // FilterNetworkAdapter adds the specified network adapter to the filter list. The adapter stays in the list
 // when the filter is closed. It does not have to exist yet: a running filter starts filtering it as soon as
-// it appears. An error means that the driver has refused to filter the adapter.
+// it appears. An error means that the driver has refused to filter the adapter, which is not added then.
 func (f *QueuedMultiInterfacePacketFilter) FilterNetworkAdapter(name string) error {
 	name = strings.TrimRight(name, "\x00") // may come as is from TcpAdapterList
 
 	f.Lock()
 	defer f.Unlock()
+	if f.filterState.load() == FilterStateRunning && !containsName(f.filterAdapterList, name) {
+		for _, adapter := range f.networkInterfaces {
+			if adapter.InternalName != name {
+				continue
+			}
+			if err := f.activateAdapter(adapter); err != nil {
+				return err
+			}
+		}
+	}
 	f.configuredAdapters = addName(f.configuredAdapters, name)
 	f.filterAdapterList = addName(f.filterAdapterList, name)
-	return f.updateAdapters()
+	return nil
 }
 
 // UnfilterNetworkAdapter removes the specified network adapter from the filter list. An error means that the
