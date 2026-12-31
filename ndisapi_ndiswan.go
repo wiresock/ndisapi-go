@@ -19,9 +19,18 @@ var openNdiswanRegistryKey = func(path string) (ndiswanRegistryKey, error) {
 	return registry.OpenKey(registry.LOCAL_MACHINE, path, registry.READ)
 }
 
+// trimAdapterName drops the NUL padding of names taken as is from TcpAdapterList.AdapterNameList.
+func trimAdapterName(name string) string {
+	if i := strings.IndexByte(name, 0); i >= 0 {
+		return name[:i]
+	}
+	return name
+}
+
 // IsNdiswanInterfaces checks the network class ComponentId and Linkage exports,
 // as in the native SDK. Registry access is read-only; missing entries are skipped.
 func (a *NdisApi) IsNdiswanInterfaces(adapterName, ndiswanName string) bool {
+	adapterName = trimAdapterName(adapterName)
 	if adapterName == "" || ndiswanName == "" {
 		return false
 	}

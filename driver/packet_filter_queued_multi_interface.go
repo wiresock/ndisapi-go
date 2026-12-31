@@ -4,8 +4,8 @@ package driver
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	A "github.com/wiresock/ndisapi-go"
@@ -33,8 +33,9 @@ type QueuedMultiInterfacePacketFilter struct {
 	networkInterfaces    []*N.NetworkAdapter
 	filterAdapterList    []string
 
-	wg     sync.WaitGroup
-	cancel context.CancelFunc
+	wg        sync.WaitGroup
+	cancel    context.CancelFunc
+	closeLock sync.Mutex // serializes starting, closing and reconfiguring
 
 	packetReadChan         chan *UnsortedPacketBlock
 	packetProcessChan      chan *UnsortedPacketBlock
@@ -70,18 +71,25 @@ func NewQueuedMultiInterfacePacketFilter(ctx context.Context, api *A.NdisApi, ad
 
 	packetEvent, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
+		_ = filter.adapterEvent.Close()
 		return nil, fmt.Errorf("error creating event for adapter: %s", err.Error())
 	}
 	filter.packetEvent = A.NewSafeEvent(packetEvent)
 
-	go filter.monitorAdapterChanges()
+	filter.networkInterfaces = newNetworkInterfaces(api, adapters, filter.packetEvent.Get())
+
 	if err := filter.SetAdapterListChangeEvent(adapterEvent); err != nil {
+		_ = filter.adapterEvent.Close()
+		_ = filter.packetEvent.Close()
 		return nil, err
 	}
-
-	err = filter.initializeNetworkInterfaces()
-	if err != nil {
-		return nil, err
+	go filter.monitorAdapterChanges()
+	if ctx.Done() != nil {
+		// Wake the monitor up so that it can exit.
+		go func() {
+			<-ctx.Done()
+			_ = filter.adapterEvent.Signal()
+		}()
 	}
 
 	return filter, nil
@@ -91,7 +99,7 @@ func NewQueuedMultiInterfacePacketFilter(ctx context.Context, api *A.NdisApi, ad
 func (f *QueuedMultiInterfacePacketFilter) UpdateAdaptersFilterState() {
 	for _, adapter := range f.networkInterfaces {
 		matched := false
-		if f.filterState == FilterStateRunning {
+		if f.filterState.load() == FilterStateRunning {
 			for _, element := range f.filterAdapterList {
 				if element == adapter.InternalName {
 					mode := uint32(0)
@@ -101,8 +109,9 @@ func (f *QueuedMultiInterfacePacketFilter) UpdateAdaptersFilterState() {
 					if f.filterIncomingPacket != nil {
 						mode |= A.MSTCP_FLAG_RECV_TUNNEL
 					}
-					adapter.SetMode(mode)
+					// The event goes first so that no packet can be queued unnoticed.
 					adapter.SetPacketEvent()
+					adapter.SetMode(mode)
 					matched = true
 					break
 				}
@@ -126,16 +135,16 @@ func (f *QueuedMultiInterfacePacketFilter) initFilter() {
 // monitorAdapterChanges monitors network adapter changes.
 func (f *QueuedMultiInterfacePacketFilter) monitorAdapterChanges() {
 	for {
-		select {
-		case <-f.ctx.Done():
+		if _, err := f.adapterEvent.Wait(windows.INFINITE); err != nil {
 			return
-		default:
-			f.adapterEvent.Wait(windows.INFINITE)
-			f.adapterEvent.Reset()
-			if f.ctx.Err() == nil {
-				f.onNetworkAdapterChange()
-			}
 		}
+		if f.ctx.Err() != nil {
+			return
+		}
+		if err := f.adapterEvent.Reset(); err != nil {
+			return
+		}
+		f.onNetworkAdapterChange()
 	}
 }
 
@@ -144,9 +153,7 @@ func (f *QueuedMultiInterfacePacketFilter) onNetworkAdapterChange() {
 	f.Lock()
 	defer f.Unlock()
 
-	f.networkInterfaces = nil
-
-	if err := f.initializeNetworkInterfaces(); err != nil {
+	if err := f.refreshNetworkInterfaces(); err != nil {
 		fmt.Println("error initializing network interfaces:", err)
 		return
 	}
@@ -156,6 +163,8 @@ func (f *QueuedMultiInterfacePacketFilter) onNetworkAdapterChange() {
 
 // FilterNetworkAdapter adds the specified network adapter to the filter list.
 func (f *QueuedMultiInterfacePacketFilter) FilterNetworkAdapter(name string) {
+	name = strings.TrimRight(name, "\x00") // may come as is from TcpAdapterList
+
 	f.Lock()
 	defer f.Unlock()
 	f.filterAdapterList = append(f.filterAdapterList, name)
@@ -164,6 +173,8 @@ func (f *QueuedMultiInterfacePacketFilter) FilterNetworkAdapter(name string) {
 
 // UnfilterNetworkAdapter removes the specified network adapter from the filter list.
 func (f *QueuedMultiInterfacePacketFilter) UnfilterNetworkAdapter(name string) {
+	name = strings.TrimRight(name, "\x00") // may come as is from TcpAdapterList
+
 	f.Lock()
 	defer f.Unlock()
 	for i, adapter := range f.filterAdapterList {
@@ -184,14 +195,28 @@ func (f *QueuedMultiInterfacePacketFilter) GetFilteredAdapters() []string {
 
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
 func (f *QueuedMultiInterfacePacketFilter) Reconfigure() error {
-	if f.filterState != FilterStateStopped {
-		return errors.New("filter is not stopped")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if f.filterState.load() != FilterStateStopped {
+		return errNotStopped
 	}
 
-	f.networkInterfaces = make([]*N.NetworkAdapter, 0)
-	if err := f.initializeNetworkInterfaces(); err != nil {
+	f.Lock()
+	defer f.Unlock()
+
+	return f.refreshNetworkInterfaces()
+}
+
+// refreshNetworkInterfaces queries the current adapter list from the driver.
+func (f *QueuedMultiInterfacePacketFilter) refreshNetworkInterfaces() error {
+	adapters, err := f.GetTcpipBoundAdaptersInfo()
+	if err != nil {
 		return err
 	}
+
+	f.adapters = adapters
+	f.networkInterfaces = newNetworkInterfaces(f.NdisApi, adapters, f.packetEvent.Get())
 
 	return nil
 }
@@ -199,13 +224,19 @@ func (f *QueuedMultiInterfacePacketFilter) Reconfigure() error {
 // StartFilter starts packet filtering.
 // If no adapter index is provided, all available adapters will be used.
 func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint32) error {
-	if f.filterState != FilterStateStopped {
-		return errors.New("filter is not stopped")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if err := f.ctx.Err(); err != nil {
+		return err
+	}
+	if !f.filterState.transition(FilterStateStopped, FilterStateStarting) {
+		return errNotStopped
 	}
 
-	f.filterState = FilterStateStarting
-
 	f.Lock()
+	defer f.Unlock()
+
 	if len(f.filterAdapterList) == 0 {
 		for i, adapter := range f.networkInterfaces {
 			if len(filterAdapterIdx) > 0 {
@@ -219,12 +250,11 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 			}
 		}
 	}
-	f.Unlock()
 
-	f.filterState = FilterStateRunning
 	f.initFilter()
+	f.filterState.store(FilterStateRunning)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(f.ctx)
 	f.cancel = cancel
 
 	f.wg.Add(4)
@@ -232,65 +262,41 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 	go f.packetProcess(ctx)
 	go f.packetWriteMstcp(ctx)
 	go f.packetWriteAdapter(ctx)
+	startWatcher(f.ctx, ctx, f.Close)
 
 	f.UpdateAdaptersFilterState()
 
 	return nil
 }
 
-// StopFilter stops packet filtering.
+// Close stops packet filtering. It must not be called from the packet callbacks.
 func (f *QueuedMultiInterfacePacketFilter) Close() error {
-	if f.filterState != FilterStateRunning {
-		return errors.New("filter is not running")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if !f.filterState.transition(FilterStateRunning, FilterStateStopping) {
+		return errNotRunning
 	}
 
-	f.filterState = FilterStateStopping
-	f.adapterEvent.Signal()
+	// Cancel first: the packet event is signaled only once to wake the reader up.
+	f.cancel()
 	f.Lock()
+	f.UpdateAdaptersFilterState()
 	for _, adapter := range f.networkInterfaces {
 		adapter.Close()
 	}
 	f.Unlock()
-	f.cancel()
-	// clear queues
-	{
-		for len(f.packetReadChan) > 0 {
-			<-f.packetReadChan
-		}
-		for len(f.packetProcessChan) > 0 {
-			<-f.packetProcessChan
-		}
-		for len(f.packetWriteMstcpChan) > 0 {
-			<-f.packetWriteMstcpChan
-		}
-		for len(f.packetWriteAdapterChan) > 0 {
-			<-f.packetWriteAdapterChan
-		}
-	}
+	_ = f.packetEvent.Signal()
 	f.wg.Wait()
-	f.filterState = FilterStateStopped
-	return nil
-}
 
-// initializeNetworkInterfaces initializes available network interface list.
-func (f *QueuedMultiInterfacePacketFilter) initializeNetworkInterfaces() error {
-	for i := 0; i < int(f.adapters.AdapterCount); i++ {
-		name := string(f.adapters.AdapterNameList[i][:])
-		adapterHandle := f.adapters.AdapterHandle[i]
-		currentAddress := f.adapters.CurrentAddress[i]
-		medium := f.adapters.AdapterMediumList[i]
-		mtu := f.adapters.MTU[i]
-
-		friendlyName := f.ConvertWindows2000AdapterName(name)
-
-		networkAdapter, err := N.NewNetworkAdapter(f.NdisApi, adapterHandle, currentAddress, name, friendlyName, medium, mtu, f.packetEvent.Get())
-		if err != nil {
-			fmt.Println("error creating network adapter", err.Error())
-			continue
+	for _, queue := range []chan *UnsortedPacketBlock{
+		f.packetReadChan, f.packetProcessChan, f.packetWriteMstcpChan, f.packetWriteAdapterChan,
+	} {
+		for len(queue) > 0 {
+			<-queue
 		}
-		f.networkInterfaces = append(f.networkInterfaces, networkAdapter)
 	}
-
+	f.filterState.store(FilterStateStopped)
 	return nil
 }
 
@@ -298,37 +304,34 @@ func (f *QueuedMultiInterfacePacketFilter) initializeNetworkInterfaces() error {
 func (q *QueuedMultiInterfacePacketFilter) packetRead(ctx context.Context) {
 	defer q.wg.Done()
 	for {
+		var packetBlock *UnsortedPacketBlock
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			if q.filterState != FilterStateRunning {
+		case packetBlock = <-q.packetReadChan:
+		}
+
+		readRequest := packetBlock.ReadRequest
+
+		// Read before waiting: the previous batch may have left packets in the driver queues.
+		for !q.ReadPacketsUnsorted(readRequest, uint32(len(readRequest)), &packetBlock.PacketsSuccess) || packetBlock.PacketsSuccess == 0 {
+			if _, err := q.packetEvent.Wait(windows.INFINITE); err != nil {
 				return
 			}
 
-			packetBlock := <-q.packetReadChan
-
-			readRequest := packetBlock.ReadRequest
-
-			for q.filterState == FilterStateRunning {
-				_, err := q.packetEvent.Wait(windows.INFINITE)
-				if err != nil {
-					ctx.Done()
-					return
-				}
-
-				err = q.packetEvent.Reset()
-				if err != nil {
-					ctx.Done()
-					return
-				}
-
-				if q.ReadPacketsUnsorted(readRequest, uint32(len(readRequest)), &packetBlock.PacketsSuccess) && packetBlock.PacketsSuccess > 0 {
-					break
-				}
+			if err := q.packetEvent.Reset(); err != nil {
+				return
 			}
 
-			q.packetProcessChan <- packetBlock
+			if ctx.Err() != nil {
+				return
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case q.packetProcessChan <- packetBlock:
 		}
 	}
 }
@@ -337,50 +340,50 @@ func (q *QueuedMultiInterfacePacketFilter) packetRead(ctx context.Context) {
 func (q *QueuedMultiInterfacePacketFilter) packetProcess(ctx context.Context) {
 	defer q.wg.Done()
 	for {
+		var packetBlock *UnsortedPacketBlock
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			if q.filterState != FilterStateRunning {
-				return
+		case packetBlock = <-q.packetProcessChan:
+		}
+
+		for i := 0; i < int(packetBlock.PacketsSuccess); i++ {
+			var adapterHandle *A.Handle
+			packetAction := A.FilterActionPass
+
+			if packetBlock.PacketBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_SEND {
+				if q.filterOutgoingPacket != nil {
+					packetAction, adapterHandle = q.filterOutgoingPacket(packetBlock.PacketBuffer[i].HAdapterQLinkUnion.GetAdapter(), &packetBlock.PacketBuffer[i])
+				}
+			} else {
+				if q.filterIncomingPacket != nil {
+					packetAction, adapterHandle = q.filterIncomingPacket(packetBlock.PacketBuffer[i].HAdapterQLinkUnion.GetAdapter(), &packetBlock.PacketBuffer[i])
+				}
 			}
 
-			packetBlock := <-q.packetProcessChan
+			if adapterHandle != nil {
+				packetBlock.PacketBuffer[i].HAdapterQLinkUnion.SetAdapter(*adapterHandle)
+			}
 
-			for i := 0; i < int(packetBlock.PacketsSuccess); i++ {
-				var adapterHandle *A.Handle
-				packetAction := A.FilterActionPass
-
+			if packetAction == A.FilterActionPass {
 				if packetBlock.PacketBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_SEND {
-					if q.filterOutgoingPacket != nil {
-						packetAction, adapterHandle = q.filterOutgoingPacket(packetBlock.PacketBuffer[i].HAdapterQLinkUnion.GetAdapter(), &packetBlock.PacketBuffer[i])
-					}
+					packetBlock.WriteAdapterRequest = append(packetBlock.WriteAdapterRequest, &packetBlock.PacketBuffer[i])
 				} else {
-					if q.filterIncomingPacket != nil {
-						packetAction, adapterHandle = q.filterIncomingPacket(packetBlock.PacketBuffer[i].HAdapterQLinkUnion.GetAdapter(), &packetBlock.PacketBuffer[i])
-					}
+					packetBlock.WriteMstcpRequest = append(packetBlock.WriteMstcpRequest, &packetBlock.PacketBuffer[i])
 				}
-
-				if adapterHandle != nil {
-					packetBlock.PacketBuffer[i].HAdapterQLinkUnion.SetAdapter(*adapterHandle)
-				}
-
-				if packetAction == A.FilterActionPass {
-					if packetBlock.PacketBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_SEND {
-						packetBlock.WriteAdapterRequest = append(packetBlock.WriteAdapterRequest, &packetBlock.PacketBuffer[i])
-					} else {
-						packetBlock.WriteMstcpRequest = append(packetBlock.WriteMstcpRequest, &packetBlock.PacketBuffer[i])
-					}
-				} else if packetAction == A.FilterActionRedirect {
-					if packetBlock.PacketBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_RECEIVE {
-						packetBlock.WriteAdapterRequest = append(packetBlock.WriteAdapterRequest, &packetBlock.PacketBuffer[i])
-					} else {
-						packetBlock.WriteMstcpRequest = append(packetBlock.WriteMstcpRequest, &packetBlock.PacketBuffer[i])
-					}
+			} else if packetAction == A.FilterActionRedirect {
+				if packetBlock.PacketBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_RECEIVE {
+					packetBlock.WriteAdapterRequest = append(packetBlock.WriteAdapterRequest, &packetBlock.PacketBuffer[i])
+				} else {
+					packetBlock.WriteMstcpRequest = append(packetBlock.WriteMstcpRequest, &packetBlock.PacketBuffer[i])
 				}
 			}
+		}
 
-			q.packetWriteMstcpChan <- packetBlock
+		select {
+		case <-ctx.Done():
+			return
+		case q.packetWriteMstcpChan <- packetBlock:
 		}
 	}
 }
@@ -389,23 +392,23 @@ func (q *QueuedMultiInterfacePacketFilter) packetProcess(ctx context.Context) {
 func (q *QueuedMultiInterfacePacketFilter) packetWriteMstcp(ctx context.Context) {
 	defer q.wg.Done()
 	for {
+		var packetBlock *UnsortedPacketBlock
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			if q.filterState != FilterStateRunning {
-				return
-			}
+		case packetBlock = <-q.packetWriteMstcpChan:
+		}
 
-			packetBlock := <-q.packetWriteMstcpChan
+		if len(packetBlock.WriteMstcpRequest) > 0 {
+			var packetsSent uint32
+			q.SendPacketsToMstcpUnsorted(packetBlock.WriteMstcpRequest, uint32(len(packetBlock.WriteMstcpRequest)), &packetsSent)
+			packetBlock.WriteMstcpRequest = packetBlock.WriteMstcpRequest[:0]
+		}
 
-			if len(packetBlock.WriteMstcpRequest) > 0 {
-				var packetsSent uint32
-				q.SendPacketsToMstcpUnsorted(packetBlock.WriteMstcpRequest, uint32(len(packetBlock.WriteMstcpRequest)), &packetsSent)
-				packetBlock.WriteMstcpRequest = packetBlock.WriteMstcpRequest[:0]
-			}
-
-			q.packetWriteAdapterChan <- packetBlock
+		select {
+		case <-ctx.Done():
+			return
+		case q.packetWriteAdapterChan <- packetBlock:
 		}
 	}
 }
@@ -414,30 +417,30 @@ func (q *QueuedMultiInterfacePacketFilter) packetWriteMstcp(ctx context.Context)
 func (q *QueuedMultiInterfacePacketFilter) packetWriteAdapter(ctx context.Context) {
 	defer q.wg.Done()
 	for {
+		var packetBlock *UnsortedPacketBlock
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			if q.filterState != FilterStateRunning {
-				return
-			}
+		case packetBlock = <-q.packetWriteAdapterChan:
+		}
 
-			packetBlock := <-q.packetWriteAdapterChan
+		if len(packetBlock.WriteAdapterRequest) > 0 {
+			var packetsSent uint32
+			q.SendPacketsToAdaptersUnsorted(packetBlock.WriteAdapterRequest, uint32(len(packetBlock.WriteAdapterRequest)), &packetsSent)
+			packetBlock.WriteAdapterRequest = packetBlock.WriteAdapterRequest[:0]
+		}
 
-			if len(packetBlock.WriteAdapterRequest) > 0 {
-				var packetsSent uint32
-				q.SendPacketsToAdaptersUnsorted(packetBlock.WriteAdapterRequest, uint32(len(packetBlock.WriteAdapterRequest)), &packetsSent)
-				packetBlock.WriteAdapterRequest = packetBlock.WriteAdapterRequest[:0]
-			}
-
-			q.packetReadChan <- packetBlock
+		select {
+		case <-ctx.Done():
+			return
+		case q.packetReadChan <- packetBlock:
 		}
 	}
 }
 
 // GetFilterState returns the current filter state.
 func (f *QueuedMultiInterfacePacketFilter) GetFilterState() FilterState {
-	return f.filterState
+	return f.filterState.load()
 }
 
 // GetInterfaceList retrieves the list of all network interfaces available for packet filtering.

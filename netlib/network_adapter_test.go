@@ -1,0 +1,62 @@
+//go:build windows
+
+package netlib
+
+import (
+	"net"
+	"reflect"
+	"syscall"
+	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	A "github.com/wiresock/ndisapi-go"
+	"github.com/wiresock/ndisapi-go/internal/winio"
+)
+
+func TestSockaddrLayout(t *testing.T) {
+	data, err := getAddrFromIPPort(net.ParseIP("192.0.2.7"), 0x1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4 := (*syscall.RawSockaddrInet4)(unsafe.Pointer(&data[0]))
+	if v4.Family != syscall.AF_INET || syscall.Ntohs(v4.Port) != 0x1234 || v4.Addr != [4]byte{192, 0, 2, 7} {
+		t.Errorf("IPv4 sockaddr = %+v", v4)
+	}
+
+	ip := net.ParseIP("2001:db8::7")
+	if data, err = getAddrFromIPPort(ip, 0x1234); err != nil {
+		t.Fatal(err)
+	}
+	v6 := (*syscall.RawSockaddrInet6)(unsafe.Pointer(&data[0]))
+	if v6.Family != syscall.AF_INET6 || syscall.Ntohs(v6.Port) != 0x1234 || !reflect.DeepEqual(net.IP(v6.Addr[:]), ip) {
+		t.Errorf("IPv6 sockaddr = %+v", v6)
+	}
+
+	if _, err = getAddrFromIPPort(nil, 0); err == nil {
+		t.Error("invalid address was accepted")
+	}
+}
+
+func TestNetworkAdapterQueriesItsOwnMode(t *testing.T) {
+	handle := A.Handle{1, 2}
+	previous := winio.DeviceIoControl
+	t.Cleanup(func() { winio.DeviceIoControl = previous })
+	winio.DeviceIoControl = func(_ windows.Handle, _ uint32, in *byte, _ uint32, _ *byte, _ uint32, _ *uint32, _ *windows.Overlapped) error {
+		if mode := (*A.AdapterMode)(unsafe.Pointer(in)); mode.AdapterHandle == handle {
+			mode.Flags = 3
+		}
+		return nil
+	}
+	adapter, err := NewNetworkAdapter(&A.NdisApi{}, handle, MacAddress{}, "\\DEVICE\\{guid}\x00\x00", "name", 0, 1500, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adapter.InternalName != `\DEVICE\{guid}` {
+		t.Errorf("internal name = %q", adapter.InternalName)
+	}
+	if mode := adapter.GetMode(); mode.Flags != 3 {
+		t.Errorf("mode = %+v", mode)
+	}
+}

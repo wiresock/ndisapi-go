@@ -9,15 +9,17 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/wiresock/ndisapi-go/internal/winio"
 )
 
 type testDeviceIoControl func(windows.Handle, uint32, *byte, uint32, *byte, uint32, *uint32, *windows.Overlapped) error
 
 func mockDeviceIoControl(t *testing.T, call testDeviceIoControl) {
 	t.Helper()
-	previous := deviceIoControl
-	deviceIoControl = call
-	t.Cleanup(func() { deviceIoControl = previous })
+	previous := winio.DeviceIoControl
+	winio.DeviceIoControl = call
+	t.Cleanup(func() { winio.DeviceIoControl = previous })
 }
 
 // Exercise both exported readers; only the Windows syscall is replaced.

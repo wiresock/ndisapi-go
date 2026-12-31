@@ -51,11 +51,27 @@ type FastIOSectionHeader struct {
 // FastIOSection represents a section containing intermediate buffers for fast I/O.
 type InitializeFastIOSection struct {
 	FastIOHeader  FastIOSectionHeader
-	FastIOPackets [AnySize]IntermediateBuffer // Assumes IntermediateBuffer is defined elsewhere
+	FastIOPackets [AnySize]IntermediateBuffer // Only the first packet; see PackedIntermediateBuffer for the rest
 }
+
+// FastIOSection gives access to all packets of a Fast I/O section. Only as many packets as fit in the
+// memory registered with the driver may be accessed.
 type FastIOSection struct {
 	FastIOHeader  FastIOSectionHeader
-	FastIOPackets [FastIOMaximumPacketBlock]IntermediateBuffer // Assumes IntermediateBuffer is defined elsewhere
+	FastIOPackets [FastIOMaximumPacketBlock]PackedIntermediateBuffer
+}
+
+// PackedIntermediateBuffer is a packet as the driver stores it in a Fast I/O section. The native
+// INTERMEDIATE_BUFFER is packed to 1566 bytes, while Go pads IntermediateBuffer to 1568, so arrays
+// shared with the driver cannot be declared as []IntermediateBuffer.
+type PackedIntermediateBuffer [IntermediateBufferSize]byte
+
+// IntermediateBufferSize is the size of the native packed INTERMEDIATE_BUFFER structure.
+const IntermediateBufferSize = unsafe.Offsetof(IntermediateBuffer{}.Buffer) + MAX_ETHER_FRAME
+
+// CopyTo copies the packet to a regular IntermediateBuffer. Both share the same field offsets.
+func (p *PackedIntermediateBuffer) CopyTo(buffer *IntermediateBuffer) {
+	copy((*PackedIntermediateBuffer)(unsafe.Pointer(buffer))[:], p[:])
 }
 
 // InitializeFastIOParams defines parameters for initializing a fast I/O section.
@@ -78,26 +94,19 @@ type unsortedReadSendRequest struct {
 	PacketsNum uint32
 }
 
-// Compile-time assertions that unsortedReadSendRequest matches the driver's
-// UNSORTED_READ_SEND_REQUEST binary layout. These guard against accidentally
-// reintroducing a slice header or otherwise changing the field layout. Each
-// declaration assigns a fixed-length array literal to a same-length array
-// variable: if the lengths differ the types are incompatible and the
-// assignment fails to compile. The total struct size is additionally pinned
-// on windows/amd64 and windows/arm64 in the respective layout files (where
-// the C compiler adds 4 bytes of trailing padding to align the struct to
-// pointer width); on x86 the per-field offset/size checks already cover
-// every byte because the struct has no trailing padding.
-var _unsortedReadSendRequestLayout unsortedReadSendRequest
+// unsortedReadSendRequestSize is the size of the native packed structure. unsafe.Sizeof cannot be
+// used because Go adds trailing padding on 64-bit targets.
+const unsortedReadSendRequestSize = uint32(unsafe.Offsetof(unsortedReadSendRequest{}.PacketsNum) + 4)
 
-var (
-	_ [0]byte                         = [unsafe.Offsetof(_unsortedReadSendRequestLayout.Packets)]byte{}
-	_ [unsafe.Sizeof(uintptr(0))]byte = [unsafe.Sizeof(_unsortedReadSendRequestLayout.Packets)]byte{}
-	_ [unsafe.Sizeof(uintptr(0))]byte = [unsafe.Offsetof(_unsortedReadSendRequestLayout.PacketsNum)]byte{}
-	_ [4]byte                         = [unsafe.Sizeof(_unsortedReadSendRequestLayout.PacketsNum)]byte{}
-)
+// initializeFastIOParamsSize is the size of the native packed structure, as above.
+const initializeFastIOParamsSize = uint32(unsafe.Offsetof(InitializeFastIOParams{}.DataSize) + 4)
 
 // InitializeFastIo initializes the Fast I/O shared memory section.
+//
+// All sections must be registered through the same NdisApi instance, and their memory must stay valid
+// until that instance is closed: the driver keeps writing to it and there is no request to unregister
+// it. Do not use memory managed by the Go garbage collector. Not available to 32-bit processes on
+// 64-bit Windows.
 func (a *NdisApi) InitializeFastIo(fastIo *InitializeFastIOSection, size uint32) bool {
 	if size < uint32(unsafe.Sizeof(InitializeFastIOSection{})) {
 		return false
@@ -108,17 +117,18 @@ func (a *NdisApi) InitializeFastIo(fastIo *InitializeFastIOSection, size uint32)
 	err := a.DeviceIoControl(
 		IOCTL_NDISRD_INITIALIZE_FAST_IO,
 		unsafe.Pointer(&params),
-		uint32(unsafe.Sizeof(params)),
+		initializeFastIOParamsSize,
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 
 	return err == nil
 }
 
-// AddSecondaryFastIo adds a secondary Fast I/O shared memory section.
+// AddSecondaryFastIo adds a secondary Fast I/O shared memory section. See InitializeFastIo for the
+// requirements on the memory.
 func (a *NdisApi) AddSecondaryFastIo(fastIo *InitializeFastIOSection, size uint32) bool {
 	if size < uint32(unsafe.Sizeof(InitializeFastIOSection{})) {
 		return false
@@ -129,10 +139,10 @@ func (a *NdisApi) AddSecondaryFastIo(fastIo *InitializeFastIOSection, size uint3
 	err := a.DeviceIoControl(
 		IOCTL_NDISRD_ADD_SECOND_FAST_IO_SECTION,
 		unsafe.Pointer(&params),
-		uint32(unsafe.Sizeof(params)),
+		initializeFastIOParamsSize,
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 
@@ -140,13 +150,34 @@ func (a *NdisApi) AddSecondaryFastIo(fastIo *InitializeFastIOSection, size uint3
 }
 
 // ReadPacketsUnsorted reads a bunch of packets from the driver packet queues without sorting by network adapter.
+// It returns true on success and stores the number of packets read in packetsSuccess.
 func (a *NdisApi) ReadPacketsUnsorted(packets []*IntermediateBuffer, packetsNum uint32, packetsSuccess *uint32) bool {
+	return a.unsortedRequest(IOCTL_NDISRD_READ_PACKETS_UNSORTED, packets, packetsNum, packetsSuccess)
+}
+
+// SendPacketsToAdaptersUnsorted sends a bunch of packets to the network adapters.
+//
+// A successful call may accept only part of the packets. packetSuccess receives how many were accepted,
+// but not which ones: it must not be used as an offset to retry from.
+func (a *NdisApi) SendPacketsToAdaptersUnsorted(packets []*IntermediateBuffer, packetsNum uint32, packetSuccess *uint32) bool {
+	return a.unsortedRequest(IOCTL_NDISRD_SEND_PACKET_TO_ADAPTER_UNSORTED, packets, packetsNum, packetSuccess)
+}
+
+// SendPacketsToMstcpUnsorted indicates a bunch of packets to the MSTCP (and other upper layer network protocols).
+//
+// See SendPacketsToAdaptersUnsorted for the meaning of packetSuccess.
+func (a *NdisApi) SendPacketsToMstcpUnsorted(packets []*IntermediateBuffer, packetsNum uint32, packetSuccess *uint32) bool {
+	return a.unsortedRequest(IOCTL_NDISRD_SEND_PACKET_TO_MSTCP_UNSORTED, packets, packetsNum, packetSuccess)
+}
+
+// unsortedRequest issues one of the unsorted read/send requests.
+func (a *NdisApi) unsortedRequest(controlCode uint32, packets []*IntermediateBuffer, packetsNum uint32, packetsSuccess *uint32) bool {
+	*packetsSuccess = 0
+
 	if packetsNum == 0 {
-		*packetsSuccess = 0
 		return true
 	}
 	if uint64(len(packets)) < uint64(packetsNum) {
-		*packetsSuccess = 0
 		return false
 	}
 
@@ -156,17 +187,15 @@ func (a *NdisApi) ReadPacketsUnsorted(packets []*IntermediateBuffer, packetsNum 
 	}
 
 	err := a.DeviceIoControl(
-		IOCTL_NDISRD_READ_PACKETS_UNSORTED,
+		controlCode,
 		unsafe.Pointer(&request),
-		uint32(unsafe.Sizeof(request)),
+		unsortedReadSendRequestSize,
 		unsafe.Pointer(&request),
-		uint32(unsafe.Sizeof(request)),
-		&a.bytesReturned,
+		unsortedReadSendRequestSize,
+		nil,
 		nil,
 	)
-
 	if err != nil {
-		*packetsSuccess = 0
 		return false
 	}
 
@@ -176,84 +205,6 @@ func (a *NdisApi) ReadPacketsUnsorted(packets []*IntermediateBuffer, packetsNum 
 		request.PacketsNum = packetsNum
 	}
 	*packetsSuccess = request.PacketsNum
-
-	return true
-}
-
-// SendPacketsToAdaptersUnsorted sends a bunch of packets to the network adapters.
-func (a *NdisApi) SendPacketsToAdaptersUnsorted(packets []*IntermediateBuffer, packetsNum uint32, packetSuccess *uint32) bool {
-	if packetsNum == 0 {
-		*packetSuccess = 0
-		return true
-	}
-	if uint64(len(packets)) < uint64(packetsNum) {
-		*packetSuccess = 0
-		return false
-	}
-
-	request := unsortedReadSendRequest{
-		Packets:    &packets[0],
-		PacketsNum: packetsNum,
-	}
-
-	err := a.DeviceIoControl(
-		IOCTL_NDISRD_SEND_PACKET_TO_ADAPTER_UNSORTED,
-		unsafe.Pointer(&request),
-		uint32(unsafe.Sizeof(request)),
-		unsafe.Pointer(&request),
-		uint32(unsafe.Sizeof(request)),
-		&a.bytesReturned,
-		nil,
-	)
-
-	if err != nil {
-		*packetSuccess = 0
-		return false
-	}
-
-	if request.PacketsNum > packetsNum {
-		request.PacketsNum = packetsNum
-	}
-	*packetSuccess = request.PacketsNum
-
-	return true
-}
-
-// SendPacketsToMstcpUnsorted indicates a bunch of packets to the MSTCP (and other upper layer network protocols).
-func (a *NdisApi) SendPacketsToMstcpUnsorted(packets []*IntermediateBuffer, packetsNum uint32, packetSuccess *uint32) bool {
-	if packetsNum == 0 {
-		*packetSuccess = 0
-		return true
-	}
-	if uint64(len(packets)) < uint64(packetsNum) {
-		*packetSuccess = 0
-		return false
-	}
-
-	request := unsortedReadSendRequest{
-		Packets:    &packets[0],
-		PacketsNum: packetsNum,
-	}
-
-	err := a.DeviceIoControl(
-		IOCTL_NDISRD_SEND_PACKET_TO_MSTCP_UNSORTED,
-		unsafe.Pointer(&request),
-		uint32(unsafe.Sizeof(request)),
-		unsafe.Pointer(&request),
-		uint32(unsafe.Sizeof(request)),
-		&a.bytesReturned,
-		nil,
-	)
-
-	if err != nil {
-		*packetSuccess = 0
-		return false
-	}
-
-	if request.PacketsNum > packetsNum {
-		request.PacketsNum = packetsNum
-	}
-	*packetSuccess = request.PacketsNum
 
 	return true
 }

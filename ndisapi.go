@@ -3,17 +3,20 @@
 package ndisapi
 
 import (
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/wiresock/ndisapi-go/internal/winio"
 )
 
 const (
-	DEVICE_NDISWANIP               = `\\DEVICE\\NDISWANIP`
+	DEVICE_NDISWANIP               = `\DEVICE\NDISWANIP`
 	USER_NDISWANIP                 = `WAN Network Interface (IP)`
-	DEVICE_NDISWANBH               = `\\DEVICE\\NDISWANBH`
+	DEVICE_NDISWANBH               = `\DEVICE\NDISWANBH`
 	USER_NDISWANBH                 = `WAN Network Interface (BH)`
-	DEVICE_NDISWANIPV6             = `\\DEVICE\\NDISWANIPV6`
+	DEVICE_NDISWANIPV6             = `\DEVICE\NDISWANIPV6`
 	USER_NDISWANIPV6               = `WAN Network Interface (IPv6)`
 	REGSTR_COMPONENTID_NDISWANIP   = `ms_ndiswanip`
 	REGSTR_COMPONENTID_NDISWANIPV6 = `ms_ndiswanipv6`
@@ -33,8 +36,6 @@ const (
 )
 
 var _ NdisApiInterface = (*NdisApi)(nil)
-
-var deviceIoControl = windows.DeviceIoControl
 
 // NdisApi represents the NDISAPI driver interface.
 type NdisApi struct {
@@ -58,7 +59,7 @@ func NewNdisApi() (*NdisApi, error) {
 	fileHandle, err := windows.CreateFile(
 		devicePath, // Device path
 		windows.GENERIC_READ|windows.GENERIC_WRITE,
-		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 		nil,
 		windows.OPEN_EXISTING,
 		windows.FILE_ATTRIBUTE_NORMAL,
@@ -86,14 +87,16 @@ func NewNdisApi() (*NdisApi, error) {
 	return ndisApi, nil
 }
 
-// Close closes the NDISAPI driver handle and event handle.
+// Close closes the NDISAPI driver handle and event handle. Calling it again is a no-op.
 func (a *NdisApi) Close() {
 	if a.fileHandle != windows.InvalidHandle {
 		windows.CloseHandle(a.fileHandle)
+		a.fileHandle = windows.InvalidHandle
 	}
 
 	if a.overlapped.HEvent != 0 {
 		windows.CloseHandle(a.overlapped.HEvent)
+		a.overlapped.HEvent = 0
 	}
 }
 
@@ -103,18 +106,21 @@ func (a *NdisApi) IsDriverLoaded() bool {
 }
 
 // GetBytesReturned retrieves the number of bytes returned by the last DeviceIoControl call.
+// The value is shared by all users of the instance, so it is only meaningful when no other
+// goroutine is issuing requests at the same time.
 func (a *NdisApi) GetBytesReturned() uint32 {
-	return a.bytesReturned
+	return atomic.LoadUint32(&a.bytesReturned)
 }
 
 // DeviceIoControl sends a control code directly to the NDISAPI driver.
 func (a *NdisApi) DeviceIoControl(service uint32, in unsafe.Pointer, sizeIn uint32, out unsafe.Pointer, sizeOut uint32, SizeRet *uint32, overlapped *windows.Overlapped) error {
+	// Requests can be issued concurrently, so each call gets its own byte count.
 	var returnedBytes uint32
 	if SizeRet == nil {
 		SizeRet = &returnedBytes
 	}
 
-	return deviceIoControl(
+	err := winio.DeviceIoControl(
 		a.fileHandle,
 		service,
 		(*byte)(in),
@@ -123,6 +129,9 @@ func (a *NdisApi) DeviceIoControl(service uint32, in unsafe.Pointer, sizeIn uint
 		sizeOut,
 		SizeRet,
 		overlapped)
+	atomic.StoreUint32(&a.bytesReturned, *SizeRet)
+
+	return err
 }
 
 // GetVersion retrieves the NDISAPI driver version.
@@ -147,8 +156,10 @@ func (a *NdisApi) GetVersion() (uint32, error) {
 }
 
 // GetIntermediateBufferPoolSize retrieves the effective size of the Windows Packet Filter internal intermediate buffer pool.
-func (a *NdisApi) GetIntermediateBufferPoolSize(size uint32) error {
-	return a.DeviceIoControl(
+func (a *NdisApi) GetIntermediateBufferPoolSize() (uint32, error) {
+	var size uint32
+
+	err := a.DeviceIoControl(
 		IOCTL_NDISRD_QUERY_IB_POOL_SIZE,
 		unsafe.Pointer(&size),
 		uint32(unsafe.Sizeof(size)),
@@ -157,4 +168,9 @@ func (a *NdisApi) GetIntermediateBufferPoolSize(size uint32) error {
 		nil,
 		nil,
 	)
+	if err != nil {
+		return 0, err
+	}
+
+	return size, nil
 }
