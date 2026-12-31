@@ -102,6 +102,24 @@ func (f *StaticFilters) RemoveFilter(position int) bool {
 	return false
 }
 
+// RemoveFilterById removes the filter with the given UniqueFilterID.
+func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
+	if uniqueFilterID == 0 {
+		return false
+	}
+	if err := f.NdisApi.DeleteStaticFilterById(uniqueFilterID); err != nil {
+		return false
+	}
+
+	for i := range f.Filters {
+		if f.Filters[i].UniqueFilterID == uniqueFilterID {
+			f.Filters = append(f.Filters[:i], f.Filters[i+1:]...)
+			break
+		}
+	}
+	return true
+}
+
 // RemoveFiltersIf removes filters from the list based on a predicate.
 func (f *StaticFilters) RemoveFiltersIf(predicate func(*Filter) bool) {
 	for i := 0; i < len(f.Filters); {
@@ -365,6 +383,15 @@ func toStaticFilter(filter *Filter) (*A.StaticFilter, error) {
 		staticFilter.TransportFilter.SetTCPUDP(ports)
 	}
 
+	if filter.ProcessID != 0 {
+		staticFilter.ValidFields |= A.PROCESS_ID_VALID
+		staticFilter.ProcessID = filter.ProcessID
+	}
+	if filter.UniqueFilterID != 0 {
+		staticFilter.ValidFields |= A.FILTER_ID_VALID
+		staticFilter.UniqueFilterID = filter.UniqueFilterID
+	}
+
 	return &staticFilter, nil
 }
 
@@ -448,6 +475,14 @@ func (f *StaticFilters) fromStaticFilter(staticFilter *A.StaticFilter) *Filter {
 			}
 		}
 	}
+
+	if staticFilter.ValidFields&A.PROCESS_ID_VALID != 0 {
+		filter.ProcessID = staticFilter.ProcessID
+	}
+	if staticFilter.ValidFields&A.FILTER_ID_VALID != 0 {
+		filter.UniqueFilterID = staticFilter.UniqueFilterID
+	}
+
 	filter.StaticFilter = staticFilter
 	return &filter
 }

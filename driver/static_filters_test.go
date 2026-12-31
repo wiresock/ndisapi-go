@@ -31,6 +31,7 @@ func TestStaticFilterKeepsAllConditions(t *testing.T) {
 			SourcePort: [2]uint16{1024, 65535}, DestinationPort: [2]uint16{443, 443},
 			Protocol: 6, Direction: PacketDirectionOut, Action: A.FilterActionDrop,
 			SourceMacAddress: net.HardwareAddr{1, 2, 3, 4, 5, 6}, EthernetType: 0x0800,
+			ProcessID: 1234, UniqueFilterID: 1 << 40,
 		},
 		"ipv6": {
 			SourceAddress: cidr(t, "2001:db8::/32"), DestinationAddress: cidr(t, "2001:db8::7/128"),
@@ -92,6 +93,10 @@ func (d *filterTable) install(t *testing.T) {
 		case A.IOCTL_NDISRD_REMOVE_FILTER_BY_INDEX:
 			i := *(*uint32)(unsafe.Pointer(in))
 			d.protocols = append(d.protocols[:i], d.protocols[i+1:]...)
+		case A.IOCTL_NDISRD_DELETE_FILTER_BY_ID:
+			if *(*uint64)(unsafe.Pointer(in)) != 77 {
+				return windows.ERROR_NOT_FOUND
+			}
 		case A.IOCTL_NDISRD_RESET_PACKET_FILTERS:
 			d.protocols = nil
 			d.resets++
@@ -152,6 +157,22 @@ func TestRemoveFiltersIfKeepsListInSync(t *testing.T) {
 	}
 	if filters.RemoveFilter(-1) || filters.RemoveFilter(2) || filters.InsertFilter(&Filter{}, -1) {
 		t.Error("invalid position was accepted")
+	}
+}
+
+func TestRemoveFilterById(t *testing.T) {
+	(&filterTable{}).install(t)
+	filters := &StaticFilters{NdisApi: &A.NdisApi{}}
+	for _, filter := range []Filter{{EthernetType: 1}, {EthernetType: 2, UniqueFilterID: 77}, {EthernetType: 3, UniqueFilterID: 78}} {
+		if !filters.AddFilterBack(&filter) {
+			t.Fatal("filter was not added")
+		}
+	}
+	if filters.RemoveFilterById(0) || filters.RemoveFilterById(78) {
+		t.Error("filter unknown to the driver was removed")
+	}
+	if !filters.RemoveFilterById(77) || !equalProtocols(filters.protocols(), 1, 3) {
+		t.Errorf("filters = %v, want [1 3]", filters.protocols())
 	}
 }
 

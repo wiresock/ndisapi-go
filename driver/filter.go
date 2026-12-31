@@ -9,6 +9,7 @@ import (
 	A "github.com/wiresock/ndisapi-go"
 )
 
+// Filter describes a static filter. Zero-valued conditions match any packet.
 type Filter struct {
 	*A.StaticFilter
 	AdapterHandle         A.Handle
@@ -22,6 +23,12 @@ type Filter struct {
 	Protocol              uint8
 	Direction             PacketDirection
 	Action                A.FilterAction
+
+	// ProcessID makes the driver remove the filter when the given process exits, unless it is zero.
+	// StaticFilters.Filters is not updated in this case.
+	ProcessID uint64
+	// UniqueFilterID identifies the filter for StaticFilters.RemoveFilterById, unless it is zero.
+	UniqueFilterID uint64
 }
 
 // Equal checks if two filters are equal
@@ -42,5 +49,7 @@ func (f *Filter) Equal(other *Filter) bool {
 		f.DestinationPort == other.DestinationPort &&
 		f.Protocol == other.Protocol &&
 		f.Direction == other.Direction &&
-		f.Action == other.Action
+		f.Action == other.Action &&
+		f.ProcessID == other.ProcessID &&
+		f.UniqueFilterID == other.UniqueFilterID
 }

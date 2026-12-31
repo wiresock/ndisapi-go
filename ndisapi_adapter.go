@@ -114,6 +114,7 @@ func (a *NdisApi) GetAdapterPacketQueueSize(adapter Handle, size *uint32) error 
 }
 
 // SetPacketEvent sets a Win32 event to be signaled when a packet arrives at the specified network adapter.
+// The event handle must grant EVENT_MODIFY_STATE access.
 func (a *NdisApi) SetPacketEvent(adapter Handle, win32Event windows.Handle) error {
 	adapterEvent := AdapterEvent{
 		AdapterHandle: adapter,
@@ -132,6 +133,7 @@ func (a *NdisApi) SetPacketEvent(adapter Handle, win32Event windows.Handle) erro
 }
 
 // SetWANEvent sets a Win32 event to be signaled when a NDISWAN adapter connect/disconnect occurs.
+// The event handle must grant EVENT_MODIFY_STATE access.
 func (a *NdisApi) SetWANEvent(win32Event windows.Handle) error {
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_SET_WAN_EVENT,
@@ -145,6 +147,7 @@ func (a *NdisApi) SetWANEvent(win32Event windows.Handle) error {
 }
 
 // SetAdapterListChangeEvent sets a Win32 event to be signaled when a network adapter list change occurs.
+// The event handle must grant EVENT_MODIFY_STATE access.
 func (a *NdisApi) SetAdapterListChangeEvent(win32Event windows.Handle) error {
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_SET_ADAPTER_EVENT,

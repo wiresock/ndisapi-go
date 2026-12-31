@@ -479,15 +479,22 @@ const (
 	FILTER_PACKET_PASS     = 0x00000001 // Pass packet if it matches the filter
 	FILTER_PACKET_DROP     = 0x00000002 // Drop packet if it matches the filter
 	FILTER_PACKET_REDIRECT = 0x00000003 // Redirect packet to WinpkFilter client application
-	FILTER_PACKET_PASS_RDR = 0x00000004 // Redirect packet to WinpkFilter client application and pass over network (listen mode)
-	FILTER_PACKET_DROP_RDR = 0x00000005 // Redirect packet to WinpkFilter client application and drop it, e.g. log but remove from the flow (listen mode)
+	FILTER_PACKET_PASS_RDR = 0x00000004 // Pass the original packet and deliver a copy for observation in any adapter mode; the copy must not be reinjected
+	FILTER_PACKET_DROP_RDR = 0x00000005 // Drop the original packet and deliver a copy for observation in any adapter mode; the copy must not be reinjected
 
 	DATA_LINK_LAYER_VALID = 0x00000001 // Match packet against data link layer filter
 	NETWORK_LAYER_VALID   = 0x00000002 // Match packet against network layer filter
 	TRANSPORT_LAYER_VALID = 0x00000004 // Match packet against transport layer filter
+	PROCESS_ID_VALID      = 0x00000008 // StaticFilter.ProcessID is valid
+	FILTER_ID_VALID       = 0x00000010 // StaticFilter.UniqueFilterID is valid
+
+	// STATIC_FILTER_ADAPTER_UNMAPPED is a reserved StaticFilter.Adapter value. The native SDK returns
+	// it to 32-bit processes for adapters it cannot map, and no filter may be set with it.
+	STATIC_FILTER_ADAPTER_UNMAPPED = 0xFFFFFFFF
 )
 
-// StaticFilter defines a static filter entry
+// StaticFilter defines a static filter entry. Its size has changed in version 3.7.1 of the driver, so static
+// filters do not work with older drivers.
 type StaticFilter struct {
 	Adapter        Handle
 	DirectionFlags uint32
@@ -503,6 +510,24 @@ type StaticFilter struct {
 	DataLinkFilter  DataLinkLayerFilter
 	NetworkFilter   NetworkLayerFilter
 	TransportFilter TransportLayerFilter
+
+	// ProcessID is the process the filter belongs to if PROCESS_ID_VALID is set in ValidFields. The
+	// driver removes the filter when the process exits.
+	ProcessID uint64
+	// UniqueFilterID identifies the filter for DeleteStaticFilterById if FILTER_ID_VALID is set in ValidFields.
+	UniqueFilterID uint64
+	Reserved       [4]uint64
+}
+
+// validateStaticFilter rejects filters that must not be sent to the driver, as the native SDK does.
+func validateStaticFilter(filter *StaticFilter) error {
+	if filter == nil {
+		return windows.ERROR_INVALID_PARAMETER
+	}
+	if binary.LittleEndian.Uint64(filter.Adapter[:]) == STATIC_FILTER_ADAPTER_UNMAPPED {
+		return windows.ERROR_INVALID_HANDLE
+	}
+	return nil
 }
 
 // StaticFilterTable represents a table of static filters
@@ -543,7 +568,8 @@ type StaticFilterWithPosition struct {
 // offset 8 - mirroring exactly how GetPacketFilterTable reads it back.
 //
 // The number of filters sent is taken from len(packet.StaticFilters); packet.TableSize is
-// ignored on send, so the header count and the filter data can never disagree.
+// ignored on send, so the header count and the filter data can never disagree. The driver refuses
+// an empty table; use ResetPacketFilterTable to remove all filters.
 func (a *NdisApi) SetPacketFilterTable(packet *StaticFilterTable) error {
 	if packet == nil {
 		return a.DeviceIoControl(
@@ -555,6 +581,12 @@ func (a *NdisApi) SetPacketFilterTable(packet *StaticFilterTable) error {
 			nil,
 			nil,
 		)
+	}
+
+	for i := range packet.StaticFilters {
+		if err := validateStaticFilter(&packet.StaticFilters[i]); err != nil {
+			return err
+		}
 	}
 
 	tableBuffer := marshalStaticFilterTable(packet)
@@ -597,6 +629,10 @@ func marshalStaticFilterTable(packet *StaticFilterTable) []byte {
 
 // AddStaticFilterFront adds a static filter to the front of the filter list in the Windows Packet Filter driver.
 func (a *NdisApi) AddStaticFilterFront(filter *StaticFilter) error {
+	if err := validateStaticFilter(filter); err != nil {
+		return err
+	}
+
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_ADD_PACKET_FILTER_FRONT,
 		unsafe.Pointer(filter),
@@ -610,6 +646,10 @@ func (a *NdisApi) AddStaticFilterFront(filter *StaticFilter) error {
 
 // AddStaticFilterBack adds a static filter to the end of the filter chain.
 func (a *NdisApi) AddStaticFilterBack(filter *StaticFilter) error {
+	if err := validateStaticFilter(filter); err != nil {
+		return err
+	}
+
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_ADD_PACKET_FILTER_BACK,
 		unsafe.Pointer(filter),
@@ -623,8 +663,8 @@ func (a *NdisApi) AddStaticFilterBack(filter *StaticFilter) error {
 
 // InsertStaticFilter inserts a static filter at a specified position in the filter chain.
 func (a *NdisApi) InsertStaticFilter(filter *StaticFilter, position uint32) error {
-	if filter == nil {
-		return windows.ERROR_INVALID_PARAMETER
+	if err := validateStaticFilter(filter); err != nil {
+		return err
 	}
 
 	request := marshalStaticFilterWithPosition(filter, position)
@@ -658,6 +698,20 @@ func (a *NdisApi) RemoveStaticFilter(index uint32) error {
 		IOCTL_NDISRD_REMOVE_FILTER_BY_INDEX,
 		unsafe.Pointer(&index),
 		uint32(unsafe.Sizeof(index)),
+		nil,
+		0,
+		nil,
+		nil,
+	)
+}
+
+// DeleteStaticFilterById removes the static filter with the given UniqueFilterID. It requires version
+// 3.7.1 or later of the driver.
+func (a *NdisApi) DeleteStaticFilterById(uniqueFilterID uint64) error {
+	return a.DeviceIoControl(
+		IOCTL_NDISRD_DELETE_FILTER_BY_ID,
+		unsafe.Pointer(&uniqueFilterID),
+		uint32(unsafe.Sizeof(uniqueFilterID)),
 		nil,
 		0,
 		nil,
