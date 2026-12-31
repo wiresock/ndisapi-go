@@ -40,7 +40,7 @@ type UDPPortMapping struct {
 
 // SocksLocalRouter handles the routing of SOCKS traffic locally.
 type SocksLocalRouter struct {
-	sync.Mutex
+	sync.Mutex // Serializes starting, stopping and network changes. The packet callback must not take it, because Stop waits for the callback.
 	*A.NdisApi // API instance for interacting with the NDIS API.
 
 	tcpConnections map[string]TCPPortMapping // Map to store TCP port mappings.
@@ -53,6 +53,7 @@ type SocksLocalRouter struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // WaitGroup to manage goroutines.
 
+	proxyMutex   sync.RWMutex        // Mutex for the proxy servers and their names. Never held while waiting for the filter.
 	proxyServers []*TransparentProxy // List of proxy servers managed by this router.
 	nameToProxy  map[string]int      // Map to associate process names with proxy indices.
 
@@ -338,7 +339,7 @@ func (s *SocksLocalRouter) Start() error {
 		return fmt.Errorf("SocksLocalRouter is already active")
 	}
 
-	for _, server := range s.proxyServers {
+	for _, server := range s.servers() {
 		s.wg.Add(1)
 		go func(server *TransparentProxy) {
 			defer s.wg.Done()
@@ -376,14 +377,17 @@ func (s *SocksLocalRouter) Stop() error {
 		return fmt.Errorf("SocksLocalRouter is already stopped")
 	}
 
-	// Cancel network interface change notifications
-	if err := N.CancelMibChangeNotify2(s.ifNotifyHandle); err != nil {
-		return fmt.Errorf("CancelMibChangeNotify2 failed: %v", err)
+	// Cancel network interface change notifications. A failure must not keep the filter running.
+	if s.ifNotifyHandle != 0 {
+		if err := N.CancelMibChangeNotify2(s.ifNotifyHandle); err != nil {
+			log.Println(fmt.Errorf("CancelMibChangeNotify2 failed: %v", err))
+		}
+		s.ifNotifyHandle = 0
 	}
 
 	s.filter.Close()
 
-	for _, server := range s.proxyServers {
+	for _, server := range s.servers() {
 		server.Stop()
 	}
 
@@ -392,6 +396,13 @@ func (s *SocksLocalRouter) Stop() error {
 
 	s.isActive = false
 	return nil
+}
+
+// servers returns a snapshot of the proxy servers.
+func (s *SocksLocalRouter) servers() []*TransparentProxy {
+	s.proxyMutex.RLock()
+	defer s.proxyMutex.RUnlock()
+	return append([]*TransparentProxy(nil), s.proxyServers...)
 }
 
 // IsDriverLoaded checks if the NDIS driver is loaded.
@@ -476,6 +487,8 @@ func (s *SocksLocalRouter) AddSocks5Proxy(endpoint *string) (int, error) {
 			return value.DstIP, value.DstPort, nil
 		})
 
+	s.proxyMutex.Lock()
+	defer s.proxyMutex.Unlock()
 	s.proxyServers = append(s.proxyServers, transparentProxy)
 
 	return len(s.proxyServers) - 1, nil
@@ -483,8 +496,8 @@ func (s *SocksLocalRouter) AddSocks5Proxy(endpoint *string) (int, error) {
 
 // AssociateProcessNameToProxy associates a process name with a proxy ID.
 func (s *SocksLocalRouter) AssociateProcessNameToProxy(processName string, proxyID int) error {
-	s.Lock()
-	defer s.Unlock()
+	s.proxyMutex.Lock()
+	defer s.proxyMutex.Unlock()
 
 	if proxyID >= len(s.proxyServers) {
 		return fmt.Errorf("AssociateProcessNameToProxy: proxy index is out of range")
@@ -496,8 +509,8 @@ func (s *SocksLocalRouter) AssociateProcessNameToProxy(processName string, proxy
 
 // GetProxyPortTCP retrieves the TCP proxy port for a given process.
 func (s *SocksLocalRouter) GetProxyPortTCP(process *N.ProcessInfo) uint16 {
-	s.Lock()
-	defer s.Unlock()
+	s.proxyMutex.RLock()
+	defer s.proxyMutex.RUnlock()
 
 	for name, proxyID := range s.nameToProxy {
 		if strings.Contains(process.PathName, name) {
@@ -512,8 +525,8 @@ func (s *SocksLocalRouter) GetProxyPortTCP(process *N.ProcessInfo) uint16 {
 
 // GetProxyPortUDP retrieves the UDP proxy port for a given process.
 func (s *SocksLocalRouter) GetProxyPortUDP(process *N.ProcessInfo) uint16 {
-	s.Lock()
-	defer s.Unlock()
+	s.proxyMutex.RLock()
+	defer s.proxyMutex.RUnlock()
 
 	for name, proxyID := range s.nameToProxy {
 		if strings.Contains(process.PathName, name) {
@@ -528,8 +541,8 @@ func (s *SocksLocalRouter) GetProxyPortUDP(process *N.ProcessInfo) uint16 {
 
 // IsTCPProxyPort checks if a given port is used by any TCP proxy.
 func (s *SocksLocalRouter) IsTCPProxyPort(port layers.TCPPort) bool {
-	s.Lock()
-	defer s.Unlock()
+	s.proxyMutex.RLock()
+	defer s.proxyMutex.RUnlock()
 
 	for _, server := range s.proxyServers {
 		if server.GetLocalTcpProxyPort() == uint16(port) {
@@ -541,8 +554,8 @@ func (s *SocksLocalRouter) IsTCPProxyPort(port layers.TCPPort) bool {
 
 // IsUDPProxyPort checks if a given port is used by any UDP proxy.
 func (s *SocksLocalRouter) IsUDPProxyPort(port layers.UDPPort) bool {
-	s.Lock()
-	defer s.Unlock()
+	s.proxyMutex.RLock()
+	defer s.proxyMutex.RUnlock()
 
 	for _, server := range s.proxyServers {
 		if server.GetLocalUdpProxyPort() == uint16(port) {
@@ -583,36 +596,45 @@ func (s *SocksLocalRouter) updateNetworkConfiguration() bool {
 }
 
 // This is a callback function to handle changes in the IP interface, typically invoked when there are network changes.
+// Stop waits for it while holding the lock, so the work is done in the background.
 func (s *SocksLocalRouter) ipInterfaceChangedCallback(callerContext uintptr, row *windows.MibIpInterfaceRow, notificationType N.MibNotificationType) uintptr {
-	adapterInfo, adapters, err := N.GetNetworkAdapterInfo(s.NdisApi)
-	if err != nil {
-		log.Fatalf("Failed to get network adapter info: %v", err)
+	go s.followDefaultAdapter()
+	return 0
+}
+
+// followDefaultAdapter restarts the filter if the default network adapter has changed.
+func (s *SocksLocalRouter) followDefaultAdapter() {
+	s.Lock()
+	defer s.Unlock()
+
+	if !s.isActive {
+		return
 	}
-	s.adapters = adapters
+
+	adapterInfo, _, err := N.GetNetworkAdapterInfo(s.NdisApi)
+	if err != nil {
+		log.Println(fmt.Errorf("Failed to get network adapter info: %v", err))
+		return
+	}
 
 	defaultAdapter, err := N.GetBestInterface(adapterInfo, "8.8.8.8")
 	if err != nil {
-		log.Println(fmt.Printf("IP Interface changed: no internet available: %v\n", err))
-		return 0
+		log.Println(fmt.Errorf("IP Interface changed: no internet available: %v", err))
+		return
 	}
 
-	selectedAdapter := defaultAdapter
-	if selectedAdapter.AdapterIndex == s.ifIndex {
+	if defaultAdapter.AdapterIndex == s.ifIndex {
 		// nothing has changed
-		return 0
+		return
 	}
 
-	s.ifIndex = selectedAdapter.AdapterIndex
-	s.defaultAdapter = selectedAdapter
-
-	go func() {
-		s.filter.Close()
-		if s.updateNetworkConfiguration() {
-			s.filter.StartFilter(int(s.ifIndex))
+	s.filter.Close()
+	if s.updateNetworkConfiguration() {
+		if err := s.filter.StartFilter(int(s.ifIndex)); err != nil {
+			log.Println(fmt.Errorf("Failed to restart filter: %v", err))
+			s.ifIndex = -1 // try again on the next change
 		}
-	}()
-
-	return 0
+	}
 }
 
 func serializePacket(b *A.IntermediateBuffer, packet gopacket.Packet) {
