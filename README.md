@@ -22,7 +22,7 @@ A Go library providing a comprehensive user-mode interface to the Windows Packet
   - Windows 7, 8 or 8.1 are not officially supported but should work on 64bit.
 - **Go Version**: Go 1.18 or later
 - **Windows Packet Filter Driver**: The driver must be installed on the system. This version of the library matches driver version 3.8.4.
-  - Static filters require driver version 3.7.1 or later, because the driver structure that describes them has changed in that version.
+  - Static filters require driver version 3.7.1 or later, because the driver structure that describes them has changed in that version. `driver.NewStaticFilters` returns an error for older drivers.
 - **Permissions**: Administrator privileges are required to interact with network drivers and interfaces.
 
 ## Installation
@@ -121,6 +121,12 @@ func main() {
 ### Static filter actions and observation copies
 
 `FilterActionPassRedirect` and `FilterActionDropRedirect` static filters pass or drop the original packet in the driver, and deliver a copy of it to the application. This applies in every adapter mode, including the tunnel mode used by the packet filters of this library. Return `FilterActionDrop` from the packet callback for such copies, otherwise the copy is put back into the network flow. `IntermediateBuffer.FilterID` identifies the static filter that matched the packet.
+
+### Working with the static filter list
+
+- Conditions that are not set in a `driver.Filter` match any packet, so a filter that only sets the protocol applies to both IPv4 and IPv6. The driver stores it as two entries. Set an address such as `0.0.0.0/0` or `::/0` to select one IP version.
+- The driver removes a filter with a `ProcessID` when that process exits. Call `StaticFilters.Sync` to drop such filters from the Go list. Adding, inserting and removing other filters works without it.
+- `LoadTable` followed by `StoreTable` keeps all conditions, including those that a `driver.Filter` cannot express, such as address ranges, TCP flags and ICMP types.
 
 ### Closing a packet filter
 

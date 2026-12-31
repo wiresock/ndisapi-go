@@ -5,6 +5,7 @@ package driver
 import (
 	"encoding/binary"
 	"net"
+	"reflect"
 	"testing"
 	"unsafe"
 
@@ -24,38 +25,63 @@ func cidr(t *testing.T, s string) net.IPNet {
 }
 
 func TestStaticFilterKeepsAllConditions(t *testing.T) {
-	filters := &StaticFilters{}
-	for name, filter := range map[string]Filter{
-		"ipv4": {
+	for name, test := range map[string]struct {
+		filter    Filter
+		selectors []uint32
+	}{
+		"ipv4": {Filter{
 			SourceAddress: cidr(t, "10.0.0.0/8"), DestinationAddress: cidr(t, "192.0.2.7/32"),
 			SourcePort: [2]uint16{1024, 65535}, DestinationPort: [2]uint16{443, 443},
 			Protocol: 6, Direction: PacketDirectionOut, Action: A.FilterActionDrop,
 			SourceMacAddress: net.HardwareAddr{1, 2, 3, 4, 5, 6}, EthernetType: 0x0800,
 			ProcessID: 1234, UniqueFilterID: 1 << 40,
-		},
-		"ipv6": {
+		}, []uint32{A.IPV4}},
+		"ipv6": {Filter{
 			SourceAddress: cidr(t, "2001:db8::/32"), DestinationAddress: cidr(t, "2001:db8::7/128"),
 			SourcePort: [2]uint16{53, 53}, DestinationPort: [2]uint16{53, 54},
 			Protocol: 17, Direction: PacketDirectionBoth, Action: A.FilterActionPassRedirect,
-		},
-		"destination_and_protocol": {DestinationAddress: cidr(t, "192.0.2.7/32"), Protocol: 17},
-		"protocol_only":            {Protocol: 17},
-		"ipv6_protocol_only":       {Protocol: 17, EthernetType: 0x86DD},
+		}, []uint32{A.IPV6}},
+		"destination_and_protocol": {Filter{DestinationAddress: cidr(t, "192.0.2.7/32"), Protocol: 17}, []uint32{A.IPV4}},
+		"any_ipv6":                 {Filter{SourceAddress: cidr(t, "::/0")}, []uint32{A.IPV6}},
+		"ipv4_protocol":            {Filter{Protocol: 17, EthernetType: 0x0800}, []uint32{A.IPV4}},
+		"ipv6_protocol":            {Filter{Protocol: 17, EthernetType: 0x86DD}, []uint32{A.IPV6}},
+		"protocol_only":            {Filter{Protocol: 17, Direction: PacketDirectionBoth}, []uint32{A.IPV4, A.IPV6}},
+		"protocol_and_process": {Filter{
+			Protocol: 17, DestinationPort: [2]uint16{53, 53}, ProcessID: 1234, UniqueFilterID: 77,
+		}, []uint32{A.IPV4, A.IPV6}},
+		"no_conditions": {Filter{}, []uint32{0}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			static, err := toStaticFilter(&filter)
-			if err != nil {
+			table := &filterTable{}
+			filters := table.install(t)
+			if !filters.AddFilterBack(&test.filter) || len(table.entries) != len(test.selectors) {
+				t.Fatalf("driver has %d entries, want %d", len(table.entries), len(test.selectors))
+			}
+			for i, selector := range test.selectors {
+				network := &table.entries[i].NetworkFilter
+				if network.Selector != selector {
+					t.Errorf("selector %d = %d, want %d", i, network.Selector, selector)
+				}
+				if test.filter.Protocol != 0 && (selector == A.IPV4 && network.GetIPv4().Protocol != test.filter.Protocol ||
+					selector == A.IPV6 && network.GetIPv6().Protocol != test.filter.Protocol) {
+					t.Errorf("entry %d does not match the protocol", i)
+				}
+			}
+			before := append([]A.StaticFilter(nil), table.entries...)
+			if _, err := filters.LoadTable(); err != nil {
 				t.Fatal(err)
 			}
-			if got := filters.fromStaticFilter(static); !got.Equal(&filter) {
-				t.Errorf("round trip changed the filter:\n got %+v\nwant %+v", got, &filter)
+			if len(filters.Filters) != 1 || !filters.Contains(&test.filter) {
+				t.Errorf("loading changed the filter:\n got %+v\nwant %+v", filters.Filters, &test.filter)
 			}
-			wantSelector := uint32(A.IPV4)
-			if name == "ipv6" || name == "ipv6_protocol_only" {
-				wantSelector = A.IPV6
+			if err := filters.StoreTable(); err != nil {
+				t.Fatal(err)
 			}
-			if static.NetworkFilter.Selector != wantSelector {
-				t.Errorf("selector = %d, want %d", static.NetworkFilter.Selector, wantSelector)
+			if !reflect.DeepEqual(table.entries, before) {
+				t.Errorf("storing changed the entries:\n got %+v\nwant %+v", table.entries, before)
+			}
+			if !filters.RemoveFilter(0) || len(table.entries) != 0 {
+				t.Errorf("%d entries are left after removing the filter", len(table.entries))
 			}
 		})
 	}
@@ -66,132 +92,436 @@ func TestStaticFilterRejectsInvalidAddresses(t *testing.T) {
 		"mixed_versions": {SourceAddress: cidr(t, "10.0.0.0/8"), DestinationAddress: cidr(t, "2001:db8::/32")},
 		"invalid_mask":   {SourceAddress: net.IPNet{IP: net.IPv4(10, 0, 0, 0), Mask: net.IPMask{255}}},
 	} {
-		if _, err := toStaticFilter(&filter); err == nil {
+		if _, err := toStaticFilters(&filter); err == nil {
 			t.Errorf("%s: filter was accepted", name)
 		}
 	}
 }
 
-// filterTable emulates the filter table of the driver, keeping only the EtherType of each filter.
+// filterTable emulates the filter table of the driver.
 type filterTable struct {
-	protocols []uint16
-	resets    int
-	reported  uint32 // overrides the reported table size
+	entries  []A.StaticFilter
+	resets   int
+	version  uint32
+	reported uint32 // added to the reported table size
+	failCode uint32 // this request fails
+
+	// afterRead runs after the table was read, for example to let a process exit at that moment.
+	afterRead func()
 }
 
-func (d *filterTable) install(t *testing.T) {
+func (d *filterTable) install(t *testing.T) *StaticFilters {
 	const size = int(unsafe.Sizeof(A.StaticFilter{}))
 	previous := winio.DeviceIoControl
 	t.Cleanup(func() { winio.DeviceIoControl = previous })
-	protocol := func(in *byte) uint16 {
-		return (*A.StaticFilter)(unsafe.Pointer(in)).DataLinkFilter.Eth8023Filter.Protocol
+
+	insert := func(index int, in unsafe.Pointer) error {
+		if index > len(d.entries) {
+			return windows.ERROR_INVALID_PARAMETER
+		}
+		var entry A.StaticFilter
+		copy((*[size]byte)(unsafe.Pointer(&entry))[:], (*[size]byte)(in)[:])
+		d.entries = append(d.entries[:index:index], append([]A.StaticFilter{entry}, d.entries[index:]...)...)
+		return nil
 	}
+	remove := func(index int) error {
+		if index < 0 || index >= len(d.entries) {
+			return windows.ERROR_NOT_FOUND
+		}
+		d.entries = append(d.entries[:index:index], d.entries[index+1:]...)
+		return nil
+	}
+
 	winio.DeviceIoControl = func(_ windows.Handle, code uint32, in *byte, sizeIn uint32, out *byte, _ uint32, returned *uint32, _ *windows.Overlapped) error {
+		if d.failCode != 0 && code == d.failCode {
+			return windows.ERROR_GEN_FAILURE
+		}
 		switch code {
+		case A.IOCTL_NDISRD_GET_VERSION:
+			*(*uint32)(unsafe.Pointer(out)) = d.version
+		case A.IOCTL_NDISRD_ADD_PACKET_FILTER_FRONT:
+			return insert(0, unsafe.Pointer(in))
 		case A.IOCTL_NDISRD_ADD_PACKET_FILTER_BACK:
-			d.protocols = append(d.protocols, protocol(in))
+			return insert(len(d.entries), unsafe.Pointer(in))
+		case A.IOCTL_NDISRD_INSERT_FILTER_BY_INDEX:
+			request := (*[4 + size]byte)(unsafe.Pointer(in))
+			return insert(int(binary.LittleEndian.Uint32(request[:])), unsafe.Pointer(&request[4]))
 		case A.IOCTL_NDISRD_REMOVE_FILTER_BY_INDEX:
-			i := *(*uint32)(unsafe.Pointer(in))
-			d.protocols = append(d.protocols[:i], d.protocols[i+1:]...)
+			return remove(int(*(*uint32)(unsafe.Pointer(in))))
 		case A.IOCTL_NDISRD_DELETE_FILTER_BY_ID:
-			if *(*uint64)(unsafe.Pointer(in)) != 77 {
-				return windows.ERROR_NOT_FOUND
-			}
+			return remove(findEntry(&A.StaticFilterTable{StaticFilters: d.entries}, *(*uint64)(unsafe.Pointer(in))))
 		case A.IOCTL_NDISRD_RESET_PACKET_FILTERS:
-			d.protocols = nil
+			d.entries = nil
 			d.resets++
 		case A.IOCTL_NDISRD_SET_PACKET_FILTERS:
 			if sizeIn <= 8 {
 				return windows.ERROR_INVALID_PARAMETER
 			}
+			d.entries = nil
+			for offset := 8; offset < int(sizeIn); offset += size {
+				_ = insert(len(d.entries), unsafe.Pointer(&(*[1 << 20]byte)(unsafe.Pointer(in))[offset]))
+			}
 		case A.IOCTL_NDISRD_GET_PACKET_FILTERS_TABLESIZE:
-			*(*uint32)(unsafe.Pointer(out)) = d.reported
+			*(*uint32)(unsafe.Pointer(out)) = uint32(len(d.entries)) + d.reported
 			*returned = 4
 		case A.IOCTL_NDISRD_GET_PACKET_FILTERS:
-			table := (*[1 << 16]byte)(unsafe.Pointer(out))
-			binary.LittleEndian.PutUint32(table[:], uint32(len(d.protocols)))
-			for i, p := range d.protocols {
-				filter := A.StaticFilter{ValidFields: A.DATA_LINK_LAYER_VALID}
-				filter.DataLinkFilter.Selector = A.ETH_802_3
-				filter.DataLinkFilter.Eth8023Filter.ValidFields = A.ETH_802_3_PROTOCOL
-				filter.DataLinkFilter.Eth8023Filter.Protocol = p
-				copy(table[8+i*size:], (*[size]byte)(unsafe.Pointer(&filter))[:])
+			table := (*[1 << 20]byte)(unsafe.Pointer(out))
+			binary.LittleEndian.PutUint32(table[:], uint32(len(d.entries)))
+			for i := range d.entries {
+				copy(table[8+i*size:], (*[size]byte)(unsafe.Pointer(&d.entries[i]))[:])
 			}
-			*returned = uint32(8 + len(d.protocols)*size)
+			*returned = uint32(8 + len(d.entries)*size)
+			if d.afterRead != nil {
+				d.afterRead()
+			}
 		}
 		return nil
 	}
+	return &StaticFilters{NdisApi: &A.NdisApi{}}
 }
 
-func (f *StaticFilters) protocols() (result []uint16) {
-	for i := range f.Filters {
-		result = append(result, f.Filters[i].EthernetType)
-	}
-	return result
-}
-
-func equalProtocols(a []uint16, b ...uint16) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+// exit removes the filters of a process the way the driver does when the process exits.
+func (d *filterTable) exit(processID uint64) {
+	var entries []A.StaticFilter
+	for i := range d.entries {
+		if d.entries[i].ProcessID != processID {
+			entries = append(entries, d.entries[i])
 		}
 	}
-	return true
+	d.entries = entries
+}
+
+// The tests below tell the filters apart by their source ports.
+
+func numbered(number uint16) Filter {
+	return Filter{SourcePort: [2]uint16{number, number}}
+}
+
+func (d *filterTable) expect(t *testing.T, want ...uint16) {
+	t.Helper()
+	var got []uint16
+	for i := range d.entries {
+		got = append(got, d.entries[i].TransportFilter.GetTCPUDP().SourcePort.StartRange)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("driver has filters %v, want %v", got, want)
+	}
+}
+
+func (f *StaticFilters) expect(t *testing.T, want ...uint16) {
+	t.Helper()
+	var got []uint16
+	for i := range f.Filters {
+		got = append(got, f.Filters[i].SourcePort[0])
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("list has filters %v, want %v", got, want)
+	}
+}
+
+func addAll(t *testing.T, filters *StaticFilters, all ...Filter) {
+	t.Helper()
+	for i := range all {
+		if !filters.AddFilterBack(&all[i]) {
+			t.Fatalf("filter %d was not added", i)
+		}
+	}
+}
+
+func TestNewStaticFiltersChecksDriverVersion(t *testing.T) {
+	table := &filterTable{}
+	table.install(t)
+	api := &A.NdisApi{} // pretend that the device was opened
+	loaded := reflect.ValueOf(api).Elem().FieldByName("isDriverLoaded")
+	*(*bool)(unsafe.Pointer(loaded.UnsafeAddr())) = true
+	for version, supported := range map[uint32]bool{
+		0x02033000: false, 0x06013000: false, 0x07003000: false, // 3.2.3, 3.6.1 and 3.7.0
+		0x07013000: true, 0x08043000: true, 0x00004000: true, // 3.7.1, 3.8.4 and 4.0.0
+	} {
+		table.version = version
+		filters, err := NewStaticFilters(api, true, true)
+		if (err == nil) != supported || (filters != nil) != supported {
+			t.Errorf("version %#x: err = %v", version, err)
+		}
+	}
+	table.failCode = A.IOCTL_NDISRD_GET_VERSION
+	if _, err := NewStaticFilters(api, true, true); err == nil {
+		t.Error("unknown version was accepted")
+	}
 }
 
 func TestRemoveFiltersIfKeepsListInSync(t *testing.T) {
 	table := &filterTable{}
-	table.install(t)
-	filters := &StaticFilters{NdisApi: &A.NdisApi{}}
-	for i := uint16(1); i <= 6; i++ {
-		if !filters.AddFilterBack(&Filter{EthernetType: i}) {
-			t.Fatal("filter was not added")
-		}
-	}
-	filters.RemoveFiltersIf(func(f *Filter) bool { return f.EthernetType != 2 && f.EthernetType != 5 })
-	if !equalProtocols(filters.protocols(), 2, 5) || !equalProtocols(table.protocols, 2, 5) {
-		t.Errorf("filters = %v, driver has %v, want [2 5]", filters.protocols(), table.protocols)
-	}
-	if filters.RemoveFilter(-1) || filters.RemoveFilter(2) || filters.InsertFilter(&Filter{}, -1) {
+	filters := table.install(t)
+	addAll(t, filters, numbered(1), numbered(2), numbered(3), numbered(4), numbered(5), numbered(6))
+	filters.RemoveFiltersIf(func(f *Filter) bool { return f.SourcePort[0] != 2 && f.SourcePort[0] != 5 })
+	filters.expect(t, 2, 5)
+	table.expect(t, 2, 5)
+	if filters.RemoveFilter(-1) || filters.RemoveFilter(2) || filters.InsertFilter(&Filter{}, -1) || filters.InsertFilter(&Filter{}, 3) {
 		t.Error("invalid position was accepted")
 	}
 }
 
-func TestRemoveFilterById(t *testing.T) {
-	(&filterTable{}).install(t)
-	filters := &StaticFilters{NdisApi: &A.NdisApi{}}
-	for _, filter := range []Filter{{EthernetType: 1}, {EthernetType: 2, UniqueFilterID: 77}, {EthernetType: 3, UniqueFilterID: 78}} {
-		if !filters.AddFilterBack(&filter) {
-			t.Fatal("filter was not added")
+func TestFiltersOfExitedProcesses(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	bound := numbered(1)
+	bound.ProcessID = 1234
+	addAll(t, filters, bound, numbered(2), numbered(3), numbered(4))
+	table.exit(1234)
+
+	inserted := numbered(9)
+	if !filters.InsertFilter(&inserted, 2) || !filters.RemoveFilter(1) {
+		t.Fatal("filter was not changed")
+	}
+	filters.expect(t, 1, 9, 3, 4)
+	table.expect(t, 9, 3, 4)
+
+	if err := filters.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	filters.expect(t, 9, 3, 4)
+
+	// Removing a filter that is gone must not touch the others, but a failure must be reported.
+	table.entries = table.entries[1:]
+	if !filters.RemoveFilter(0) {
+		t.Error("filter that is gone was not removed from the list")
+	}
+	table.failCode = A.IOCTL_NDISRD_DELETE_FILTER_BY_ID
+	if filters.RemoveFilter(0) {
+		t.Error("failure was not reported")
+	}
+	filters.expect(t, 3, 4)
+	table.expect(t, 3, 4)
+}
+
+func TestInsertFilterWhileProcessExits(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	bound := numbered(1)
+	bound.ProcessID = 1234
+	addAll(t, filters, bound, numbered(2), numbered(3), Filter{SourcePort: [2]uint16{4, 4}, Protocol: 17})
+	table.afterRead = func() { table.exit(1234) }
+
+	inserted := Filter{SourcePort: [2]uint16{9, 9}, Protocol: 17}
+	if !filters.InsertFilter(&inserted, 2) {
+		t.Fatal("filter was not inserted")
+	}
+	filters.expect(t, 1, 2, 9, 3, 4)
+	table.expect(t, 2, 9, 9, 3, 4, 4)
+	for i, selector := range []uint32{A.IPV4, A.IPV6} {
+		if table.entries[1+i].NetworkFilter.Selector != selector {
+			t.Errorf("entry %d has selector %d", i, table.entries[1+i].NetworkFilter.Selector)
 		}
-	}
-	if filters.RemoveFilterById(0) || filters.RemoveFilterById(78) {
-		t.Error("filter unknown to the driver was removed")
-	}
-	if !filters.RemoveFilterById(77) || !equalProtocols(filters.protocols(), 1, 3) {
-		t.Errorf("filters = %v, want [1 3]", filters.protocols())
 	}
 }
 
-func TestLoadAndStoreTable(t *testing.T) {
-	table := &filterTable{protocols: []uint16{7, 8}, reported: 3} // one filter disappears between the calls
-	table.install(t)
-	filters := &StaticFilters{NdisApi: &A.NdisApi{}}
-	if loaded, err := filters.LoadTable(); err != nil || loaded.TableSize != 2 || !equalProtocols(filters.protocols(), 7, 8) {
-		t.Fatalf("filters = %v, err = %v", filters.protocols(), err)
+func TestAddFilterKeepsNothingOnFailure(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	addAll(t, filters, numbered(1), numbered(2))
+	filter := Filter{SourcePort: [2]uint16{9, 9}, Protocol: 17}
+	for _, code := range []uint32{
+		A.IOCTL_NDISRD_ADD_PACKET_FILTER_FRONT, A.IOCTL_NDISRD_ADD_PACKET_FILTER_BACK,
+		A.IOCTL_NDISRD_INSERT_FILTER_BY_INDEX, A.IOCTL_NDISRD_GET_PACKET_FILTERS,
+	} {
+		table.failCode = code
+		for position := 0; position <= 2; position++ {
+			before := len(filters.Filters)
+			if filters.InsertFilter(&filter, position) {
+				table.failCode = 0
+				if !filters.RemoveFilter(position) {
+					t.Fatal("filter was not removed")
+				}
+				table.failCode = code
+			}
+			if len(filters.Filters) != before || len(table.entries) != 2 {
+				t.Errorf("%#x, position %d: %d filters, %d entries", code, position, len(filters.Filters), len(table.entries))
+			}
+		}
 	}
+	table.expect(t, 1, 2)
+}
+
+func TestRemoveFilterById(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	first, second := numbered(1), numbered(2)
+	first.UniqueFilterID, second.UniqueFilterID = 77, 78
+	first.Protocol = 17
+	addAll(t, filters, first, second)
+	if filters.RemoveFilterById(0) || filters.RemoveFilterById(79) {
+		t.Error("unknown filter was removed")
+	}
+	if filters.AddFilterBack(&second) {
+		t.Error("filter with the same ID was added")
+	}
+	if !filters.RemoveFilterById(77) {
+		t.Error("filter was not removed")
+	}
+	filters.expect(t, 2)
+	table.expect(t, 2)
+}
+
+func TestLoadAndStoreTable(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	addAll(t, filters, numbered(7), numbered(8))
+	table.reported = 1 // one filter disappears between the calls
+	if loaded, err := filters.LoadTable(); err != nil || loaded.TableSize != 2 {
+		t.Fatalf("table = %+v, err = %v", loaded, err)
+	}
+	table.reported = 0
+	filters.expect(t, 7, 8)
 	if err := filters.StoreTable(); err != nil || table.resets != 0 {
 		t.Fatalf("resets = %d, err = %v", table.resets, err)
 	}
 
-	table.reported = 0
+	// The list is public, so it may hold copies and new filters when it is stored.
+	filters.Filters = append(filters.Filters, filters.Filters[0], numbered(9))
+	if err := filters.StoreTable(); err != nil {
+		t.Fatal(err)
+	}
+	table.expect(t, 7, 8, 7, 9)
+	if !filters.RemoveFilter(2) {
+		t.Error("copy was not removed")
+	}
+	filters.expect(t, 7, 8, 9)
+	table.expect(t, 7, 8, 9)
+
+	filters.Filters[0].UniqueFilterID, filters.Filters[1].UniqueFilterID = 5, 5
+	if filters.StoreTable() == nil {
+		t.Error("filters with the same ID were stored")
+	}
+
+	table.entries = nil
 	if _, err := filters.LoadTable(); err != nil || len(filters.Filters) != 0 {
-		t.Fatalf("filters = %v, err = %v", filters.protocols(), err)
+		t.Fatalf("filters = %v, err = %v", filters.Filters, err)
 	}
 	if err := filters.StoreTable(); err != nil || table.resets != 1 {
 		t.Fatalf("empty table: resets = %d, err = %v", table.resets, err)
+	}
+}
+
+// foreignEntries returns entries as other applications may set them, without unique IDs and with
+// conditions that a Filter cannot express.
+func foreignEntries() []A.StaticFilter {
+	entries := make([]A.StaticFilter, 5)
+	for i := range entries {
+		entries[i].DirectionFlags = A.PACKET_FLAG_ON_RECEIVE
+		entries[i].FilterAction = A.FILTER_PACKET_DROP
+	}
+
+	entries[0].ValidFields = A.NETWORK_LAYER_VALID // all IPv6
+	entries[0].NetworkFilter.SetIPv6(A.IPv6Filter{})
+
+	ranged := A.IPv4Filter{ValidFields: A.IP_V4_FILTER_SRC_ADDRESS | A.IP_V4_FILTER_PROTOCOL, Protocol: 6}
+	ranged.SourceAddress.SetRange(A.IPv4Range{StartIP: 1, EndIP: 9})
+	entries[1].ValidFields = A.NETWORK_LAYER_VALID | A.TRANSPORT_LAYER_VALID
+	entries[1].NetworkFilter.SetIPv4(ranged)
+	entries[1].TransportFilter.SetTCPUDP(A.TCPUDPFilter{ValidFields: A.TCPUDP_TCP_FLAGS, TCPFlags: 2})
+
+	entries[2].ValidFields = A.NETWORK_LAYER_VALID | A.TRANSPORT_LAYER_VALID // ICMP echo requests
+	entries[2].NetworkFilter.SetIPv4(A.IPv4Filter{ValidFields: A.IP_V4_FILTER_PROTOCOL, Protocol: 1})
+	entries[2].TransportFilter.SetICMP(A.ICMPFilter{ValidFields: A.ICMP_TYPE, TypeRange: A.ByteRange{StartRange: 8, EndRange: 8}})
+
+	entries[3] = entries[0] // a duplicate
+	entries[4].ValidFields = A.NETWORK_LAYER_VALID
+	entries[4].NetworkFilter.Selector = 9 // unknown to this library
+	return entries
+}
+
+func TestStoreTableKeepsForeignConditions(t *testing.T) {
+	table := &filterTable{entries: foreignEntries()}
+	filters := table.install(t)
+	if _, err := filters.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	if len(filters.Filters) != len(table.entries) {
+		t.Fatalf("filters = %d", len(filters.Filters))
+	}
+	if filters.Contains(&Filter{Action: A.FilterActionDrop}) {
+		t.Error("an entry with conditions equals a filter without any")
+	}
+	visible := filters.Filters[1]
+	visible.StaticFilter = nil
+	if filters.Contains(&visible) || !filters.Contains(&filters.Filters[1]) {
+		t.Error("hidden conditions were not compared")
+	}
+	if err := filters.StoreTable(); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range foreignEntries() {
+		got := table.entries[i]
+		got.ValidFields &^= A.FILTER_ID_VALID
+		got.UniqueFilterID = 0
+		if got != want {
+			t.Errorf("entry %d changed:\n got %+v\nwant %+v", i, got, want)
+		}
+	}
+}
+
+func TestChangedForeignFiltersAreNotWidened(t *testing.T) {
+	table := &filterTable{entries: foreignEntries()}
+	filters := table.install(t)
+	if _, err := filters.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range filters.Filters {
+		filters.Filters[i].Action = A.FilterActionPass
+	}
+	filters.Filters[1].DestinationAddress = cidr(t, "192.0.2.0/24")
+	filters.Filters[1].DestinationPort = [2]uint16{80, 80}
+	if err := filters.StoreTable(); err != nil {
+		t.Fatal(err)
+	}
+	want := foreignEntries()
+	for i, entry := range table.entries {
+		if entry.FilterAction != A.FILTER_PACKET_PASS || i != 1 &&
+			(entry.NetworkFilter != want[i].NetworkFilter || entry.TransportFilter != want[i].TransportFilter) {
+			t.Errorf("entry %d: %+v", i, entry)
+		}
+	}
+	ipv4, ports := table.entries[1].NetworkFilter.GetIPv4(), table.entries[1].TransportFilter.GetTCPUDP()
+	if source := ipv4.SourceAddress.GetRange(); source == nil || source.EndIP != 9 || ipv4.Protocol != 6 ||
+		ipv4.ValidFields != A.IP_V4_FILTER_SRC_ADDRESS|A.IP_V4_FILTER_DEST_ADDRESS|A.IP_V4_FILTER_PROTOCOL {
+		t.Errorf("network conditions: %+v", ipv4)
+	}
+	if ports.ValidFields != A.TCPUDP_DEST_PORT|A.TCPUDP_TCP_FLAGS || ports.TCPFlags != 2 || ports.DestinationPort.EndRange != 80 {
+		t.Errorf("transport conditions: %+v", ports)
+	}
+
+	// Ports cannot be combined with ICMP types, and nothing is known about the last entry.
+	filters.Filters[2].DestinationPort = [2]uint16{80, 80}
+	if filters.StoreTable() == nil {
+		t.Error("ICMP conditions were replaced")
+	}
+	filters.Filters[2].DestinationPort = [2]uint16{}
+	filters.Filters[4].Protocol = 6
+	if filters.StoreTable() == nil {
+		t.Error("unknown conditions were replaced")
+	}
+}
+
+// Entries without a unique ID can only be removed by index.
+func TestRemoveForeignFilter(t *testing.T) {
+	table := &filterTable{entries: foreignEntries()}
+	table.entries[1].ValidFields |= A.PROCESS_ID_VALID
+	table.entries[1].ProcessID = 1234
+	filters := table.install(t)
+	if _, err := filters.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	table.exit(1234)
+	table.entries[2].PacketsIn = 5
+	if !filters.RemoveFilter(3) { // the second one of two equal entries
+		t.Fatal("filter was not removed")
+	}
+	want := foreignEntries()
+	if !reflect.DeepEqual(table.entries, []A.StaticFilter{want[0], want[2], want[4]}) {
+		t.Errorf("entries = %+v", table.entries)
+	}
+	if !filters.RemoveFilter(1) || len(table.entries) != 3 {
+		t.Error("removing a filter that is gone changed the table")
 	}
 }

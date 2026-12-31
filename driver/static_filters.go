@@ -3,6 +3,9 @@
 package driver
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -10,15 +13,29 @@ import (
 	A "github.com/wiresock/ndisapi-go"
 )
 
+// StaticFilters manages the static filter table of the driver.
+//
+// The driver removes a filter with a ProcessID on its own when that process exits, and other applications
+// may change the table too. Filters is not updated in these cases, call Sync to do so. The filters are
+// tracked by their unique IDs, so changing or removing one of them never affects a different one.
 type StaticFilters struct {
 	*A.NdisApi
 	Filters []Filter
 }
 
-// NewStaticFilters constructs a StaticFilters.
+// NewStaticFilters constructs a StaticFilters. It fails if the driver is older than version 3.7.1, because
+// such drivers use a different filter structure.
 func NewStaticFilters(api *A.NdisApi, filterCache, fragmentCache bool) (*StaticFilters, error) {
 	if !api.IsDriverLoaded() {
 		return nil, fmt.Errorf("windows packet filter driver is not available")
+	}
+
+	version, err := api.GetVersion()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the driver version: %v", err)
+	}
+	if err := checkDriverVersion(version); err != nil {
+		return nil, err
 	}
 
 	staticFilter := &StaticFilters{
@@ -26,7 +43,7 @@ func NewStaticFilters(api *A.NdisApi, filterCache, fragmentCache bool) (*StaticF
 		Filters: []Filter{},
 	}
 
-	err := api.SetPacketFilterCacheState(filterCache)
+	err = api.SetPacketFilterCacheState(filterCache)
 	if err != nil {
 		return nil, fmt.Errorf("failed to set packet filter cache state: %v", err)
 	}
@@ -39,6 +56,16 @@ func NewStaticFilters(api *A.NdisApi, filterCache, fragmentCache bool) (*StaticF
 	return staticFilter, nil
 }
 
+// checkDriverVersion returns an error if the driver does not support the current StaticFilter structure.
+func checkDriverVersion(version uint32) error {
+	// Version 3.7.1 is reported as 0x07013000: the minor version, the revision, and then the major version.
+	major, minor, revision := version>>12&0xF, version>>24, version>>16&0xFF
+	if major<<16|minor<<8|revision < 0x030701 {
+		return fmt.Errorf("static filters require driver version 3.7.1 or later, but version %d.%d.%d is installed", major, minor, revision)
+	}
+	return nil
+}
+
 // Close removes all filters from the driver.
 func (f *StaticFilters) Close() {
 	if err := f.ResetPacketFilterTable(); err == nil {
@@ -48,58 +75,142 @@ func (f *StaticFilters) Close() {
 
 // AddFilterFront adds a filter to the front of the filter list.
 func (f *StaticFilters) AddFilterFront(filter *Filter) bool {
-	staticFilter, err := toStaticFilter(filter)
+	added, entries, err := f.prepare(filter)
 	if err != nil {
 		return false
 	}
-	if err := f.NdisApi.AddStaticFilterFront(staticFilter); err == nil {
-		f.Filters = append([]Filter{*filter}, f.Filters...)
-		return true
+	for i := len(entries) - 1; i >= 0; i-- {
+		if err := f.NdisApi.AddStaticFilterFront(&entries[i]); err != nil {
+			f.deleteEntries(entries[i+1:])
+			return false
+		}
 	}
-	return false
+	f.Filters = append([]Filter{added}, f.Filters...)
+	return true
 }
 
 // AddFilterBack adds a filter to the back of the filter list.
 func (f *StaticFilters) AddFilterBack(filter *Filter) bool {
-	staticFilter, err := toStaticFilter(filter)
+	added, entries, err := f.prepare(filter)
 	if err != nil {
 		return false
 	}
-	if err := f.NdisApi.AddStaticFilterBack(staticFilter); err == nil {
-		f.Filters = append(f.Filters, *filter)
-		return true
+	for i := range entries {
+		if err := f.NdisApi.AddStaticFilterBack(&entries[i]); err != nil {
+			f.deleteEntries(entries[:i])
+			return false
+		}
 	}
-	return false
+	f.Filters = append(f.Filters, added)
+	return true
 }
 
 // InsertFilter inserts a filter at the specified position in the filter list.
 func (f *StaticFilters) InsertFilter(filter *Filter, position int) bool {
-	if position < 0 || position > len(f.Filters) {
+	switch {
+	case position < 0 || position > len(f.Filters):
 		return false
+	case position == 0:
+		return f.AddFilterFront(filter)
+	case position == len(f.Filters):
+		return f.AddFilterBack(filter)
 	}
 
-	staticFilter, err := toStaticFilter(filter)
+	added, entries, err := f.prepare(filter)
 	if err != nil {
 		return false
 	}
-	if err := f.NdisApi.InsertStaticFilter(staticFilter, uint32(position)); err == nil {
-		f.Filters = append(f.Filters[:position], append([]Filter{*filter}, f.Filters[position:]...)...)
-		return true
+	if !f.insertEntries(entries, position) {
+		return false
 	}
+
+	filters := append([]Filter(nil), f.Filters[:position]...)
+	f.Filters = append(append(filters, added), f.Filters[position:]...)
+	return true
+}
+
+// insertEntries puts entries in front of the first filter at or after position that the driver still has.
+func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bool {
+	// The driver only inserts by index, which is wrong if filters disappear after the table was read.
+	// This is rare, so the result is checked and the insertion is repeated if needed.
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			f.deleteEntries(entries)
+		}
+		table, err := f.readTable()
+		if err != nil {
+			return false
+		}
+		index := firstEntry(f.locate(table)[position:])
+		for i := len(entries) - 1; i >= 0; i-- {
+			if index < 0 {
+				err = f.NdisApi.AddStaticFilterBack(&entries[len(entries)-1-i])
+			} else {
+				err = f.NdisApi.InsertStaticFilter(&entries[i], uint32(index))
+			}
+			if err != nil {
+				break
+			}
+		}
+		if err != nil {
+			continue // the index may be out of range by now
+		}
+
+		if table, err = f.readTable(); err != nil {
+			f.deleteEntries(entries)
+			return false
+		}
+		last := findEntry(table, entries[len(entries)-1].UniqueFilterID)
+		if next := firstEntry(f.locate(table)[position:]); last >= 0 && (next < 0 || last < next) {
+			return true
+		}
+	}
+	f.deleteEntries(entries)
 	return false
 }
 
-// RemoveFilter removes a filter at the specified position in the filter list.
+// RemoveFilter removes a filter at the specified position in the filter list. It also succeeds if the
+// driver does not have the filter any more.
 func (f *StaticFilters) RemoveFilter(position int) bool {
 	if position < 0 || position >= len(f.Filters) {
 		return false
 	}
 
-	if err := f.NdisApi.RemoveStaticFilter(uint32(position)); err == nil {
-		f.Filters = append(f.Filters[:position], f.Filters[position+1:]...)
-		return true
+	if !f.removeFromDriver(position) {
+		return false
 	}
-	return false
+	f.Filters = append(f.Filters[:position], f.Filters[position+1:]...)
+	return true
+}
+
+// removeFromDriver removes all entries of a filter and reports whether none of them is left.
+func (f *StaticFilters) removeFromDriver(position int) bool {
+	ids := f.Filters[position].entryIDs
+	if len(ids) > 0 {
+		failed := false
+		for _, id := range ids {
+			if err := f.NdisApi.DeleteStaticFilterById(id); err != nil {
+				failed = true
+			}
+		}
+		if !failed {
+			return true
+		}
+	}
+
+	table, err := f.readTable()
+	if err != nil {
+		return false
+	}
+	entries := f.locate(table)[position]
+	if len(entries) == 0 {
+		return true // removed already, for example because its process has exited
+	}
+	if len(ids) > 0 {
+		return false
+	}
+	// Loaded from the driver without a unique ID, so that only the index is left to identify it.
+	return f.NdisApi.RemoveStaticFilter(uint32(entries[0])) == nil
 }
 
 // RemoveFilterById removes the filter with the given UniqueFilterID.
@@ -107,17 +218,12 @@ func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
 	if uniqueFilterID == 0 {
 		return false
 	}
-	if err := f.NdisApi.DeleteStaticFilterById(uniqueFilterID); err != nil {
-		return false
-	}
-
 	for i := range f.Filters {
 		if f.Filters[i].UniqueFilterID == uniqueFilterID {
-			f.Filters = append(f.Filters[:i], f.Filters[i+1:]...)
-			break
+			return f.RemoveFilter(i)
 		}
 	}
-	return true
+	return f.NdisApi.DeleteStaticFilterById(uniqueFilterID) == nil
 }
 
 // RemoveFiltersIf removes filters from the list based on a predicate.
@@ -132,21 +238,33 @@ func (f *StaticFilters) RemoveFiltersIf(predicate func(*Filter) bool) {
 
 // Contains checks if a filter is present in the list.
 func (f *StaticFilters) Contains(filter *Filter) bool {
-	for _, existingFilter := range f.Filters {
-		if existingFilter.Equal(filter) {
+	for i := range f.Filters {
+		if f.Filters[i].Equal(filter) {
 			return true
 		}
 	}
 	return false
 }
 
-// StoreTable stores the current filter table to the driver.
-//
-// The table is built with a properly allocated StaticFilters slice and handed to
-// SetPacketFilterTable, which marshals it into the contiguous layout the driver expects.
-// (The previous implementation overlaid *StaticFilterTable on a zeroed []byte and wrote
-// through the resulting nil slice header, which panics with index-out-of-range as soon as
-// any filter is present.)
+// Sync drops the filters that the driver does not have any more from the list, such as those of processes
+// that have exited. Unlike LoadTable it does not add filters set by other applications.
+func (f *StaticFilters) Sync() error {
+	table, err := f.readTable()
+	if err != nil {
+		return fmt.Errorf("failed to get the filter table: %v", err)
+	}
+	filters := make([]Filter, 0, len(f.Filters))
+	for i, entries := range f.locate(table) {
+		if len(entries) > 0 {
+			filters = append(filters, f.Filters[i])
+		}
+	}
+	f.Filters = filters
+	return nil
+}
+
+// StoreTable replaces the filter table of the driver with the current filter list. Filters of processes
+// that have exited are stored again, unless they are dropped with Sync first.
 func (f *StaticFilters) StoreTable() error {
 	// The driver refuses an empty table, it has to be reset instead.
 	if len(f.Filters) == 0 {
@@ -156,57 +274,242 @@ func (f *StaticFilters) StoreTable() error {
 		return nil
 	}
 
-	table := &A.StaticFilterTable{
-		TableSize:     uint32(len(f.Filters)),
-		StaticFilters: make([]A.StaticFilter, len(f.Filters)),
+	filters := append([]Filter(nil), f.Filters...)
+	used := make(map[uint64]bool)
+	for i := range filters {
+		if id := filters[i].UniqueFilterID; id != 0 {
+			if used[id] {
+				return fmt.Errorf("invalid filter %d: %v", i, errDuplicateID)
+			}
+			used[id] = true
+		}
 	}
 
-	for i := range f.Filters {
-		staticFilter, err := toStaticFilter(&f.Filters[i])
+	table := &A.StaticFilterTable{}
+	for i := range filters {
+		entries, err := toStaticFilters(&filters[i])
 		if err != nil {
 			return fmt.Errorf("invalid filter %d: %v", i, err)
 		}
-		table.StaticFilters[i] = *staticFilter
+		if err := assignIDs(&filters[i], entries, used); err != nil {
+			return err
+		}
+		table.StaticFilters = append(table.StaticFilters, entries...)
 	}
+	table.TableSize = uint32(len(table.StaticFilters))
 
 	if err := f.SetPacketFilterTable(table); err != nil {
 		return fmt.Errorf("failed to store filter table: %v", err)
 	}
+	f.Filters = filters
 
 	return nil
 }
 
 // LoadTable loads the filter table from the driver. An empty table is not an error.
+//
+// A Filter cannot express every condition of the driver, for example ranges of addresses, TCP flags and
+// ICMP types. Such conditions are kept in Filter.StaticFilter and are stored again by StoreTable.
 func (f *StaticFilters) LoadTable() (*A.StaticFilterTable, error) {
-	tableSize, err := f.GetPacketFilterTableSize()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get packet filter table size: %v", err)
-	}
-	if tableSize == 0 {
-		f.Filters = []Filter{}
-		return &A.StaticFilterTable{}, nil
-	}
-
-	table, err := f.GetPacketFilterTable(tableSize)
+	table, err := f.readTable()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get the filter table: %v", err)
 	}
 
-	// Rebuild the filters list. The table may have shrunk since its size was queried.
+	// Rebuild the filters list.
 	f.Filters = make([]Filter, 0, len(table.StaticFilters))
 	for i := range table.StaticFilters {
-		staticFilter := table.StaticFilters[i]
-		f.Filters = append(f.Filters, *f.fromStaticFilter(&staticFilter))
+		entry := table.StaticFilters[i]
+		if last := len(f.Filters) - 1; last >= 0 && isIPv6Companion(&f.Filters[last], &entry) {
+			filter := &f.Filters[last]
+			filter.SourceAddress = net.IPNet{}
+			filter.entryIDs = append(filter.entryIDs, entry.UniqueFilterID)
+			continue
+		}
+		f.Filters = append(f.Filters, *fromStaticFilter(&entry))
 	}
 
 	return table, nil
 }
 
-// networkSelector returns the IP version a filter applies to. A filter without addresses, that is one
-// that only matches the protocol, applies to IPv4 unless its EthernetType is that of IPv6.
-func networkSelector(filter *Filter) (uint32, error) {
-	const etherTypeIPv6 = 0x86DD
+// readTable returns the current filter table of the driver. It may shrink while it is being read.
+func (f *StaticFilters) readTable() (*A.StaticFilterTable, error) {
+	tableSize, err := f.GetPacketFilterTableSize()
+	if err != nil {
+		return nil, err
+	}
+	if tableSize == 0 {
+		return &A.StaticFilterTable{}, nil
+	}
+	return f.GetPacketFilterTable(tableSize)
+}
 
+// locate returns the indexes of the entries of each filter in a table read from the driver.
+func (f *StaticFilters) locate(table *A.StaticFilterTable) [][]int {
+	result := make([][]int, len(f.Filters))
+	used := make([]bool, len(table.StaticFilters))
+	for i := range f.Filters {
+		filter := &f.Filters[i]
+		for _, id := range filter.entryIDs {
+			if index := findEntry(table, id); index >= 0 {
+				result[i] = append(result[i], index)
+			}
+		}
+		if len(filter.entryIDs) > 0 || filter.StaticFilter == nil {
+			continue
+		}
+		for index := range table.StaticFilters {
+			entry := &table.StaticFilters[index]
+			if !used[index] && entry.ValidFields&A.FILTER_ID_VALID == 0 && withoutStatistics(entry) == withoutStatistics(filter.StaticFilter) {
+				used[index] = true
+				result[i] = []int{index}
+				break
+			}
+		}
+	}
+	return result
+}
+
+// findEntry returns the index of the table entry with the given unique ID or -1.
+func findEntry(table *A.StaticFilterTable, id uint64) int {
+	for i := range table.StaticFilters {
+		if table.StaticFilters[i].ValidFields&A.FILTER_ID_VALID != 0 && table.StaticFilters[i].UniqueFilterID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// firstEntry returns the lowest of the located indexes or -1.
+func firstEntry(located [][]int) int {
+	first := -1
+	for _, entries := range located {
+		for _, index := range entries {
+			if first < 0 || index < first {
+				first = index
+			}
+		}
+	}
+	return first
+}
+
+func withoutStatistics(entry *A.StaticFilter) A.StaticFilter {
+	result := *entry
+	result.LastReset, result.PacketsIn, result.BytesIn, result.PacketsOut, result.BytesOut = 0, 0, 0, 0, 0
+	return result
+}
+
+// deleteEntries reverts a partly added filter.
+func (f *StaticFilters) deleteEntries(entries []A.StaticFilter) {
+	for i := range entries {
+		_ = f.NdisApi.DeleteStaticFilterById(entries[i].UniqueFilterID)
+	}
+}
+
+// prepare returns a copy of a filter to be added to the list, and its driver entries.
+func (f *StaticFilters) prepare(filter *Filter) (Filter, []A.StaticFilter, error) {
+	used := make(map[uint64]bool)
+	for i := range f.Filters {
+		if id := f.Filters[i].UniqueFilterID; id != 0 && id == filter.UniqueFilterID {
+			return Filter{}, nil, errDuplicateID
+		}
+		for _, id := range f.Filters[i].entryIDs {
+			used[id] = true
+		}
+	}
+
+	added := *filter
+	added.entryIDs = nil // may be a copy of a filter in the list
+	entries, err := toStaticFilters(&added)
+	if err != nil {
+		return Filter{}, nil, err
+	}
+	if err := assignIDs(&added, entries, used); err != nil {
+		return Filter{}, nil, err
+	}
+	return added, entries, nil
+}
+
+// Filters without a UniqueFilterID get a random one, which has this value in its upper half. The lowest
+// bit is set for the second entry of a filter that applies to both IP versions.
+const (
+	generatedIDPrefix = 0x4E444753 // "NDGS"
+	companionIDFlag   = 1
+)
+
+func isGeneratedID(id uint64) bool {
+	return id>>32 == generatedIDPrefix
+}
+
+func isIPv6Companion(previous *Filter, entry *A.StaticFilter) bool {
+	if len(previous.entryIDs) != 1 || entry.ValidFields&A.FILTER_ID_VALID == 0 ||
+		!isGeneratedID(entry.UniqueFilterID) || entry.UniqueFilterID&companionIDFlag == 0 {
+		return false
+	}
+	// Check that both entries still are what the filter would be stored as.
+	merged := *previous
+	merged.SourceAddress = net.IPNet{}
+	entries, err := toStaticFilters(&merged)
+	if err != nil || len(entries) != 2 {
+		return false
+	}
+	for i, stored := range []*A.StaticFilter{previous.StaticFilter, entry} {
+		entries[i].ValidFields |= A.FILTER_ID_VALID
+		entries[i].UniqueFilterID = stored.UniqueFilterID
+		if entries[i] != withoutStatistics(stored) {
+			return false
+		}
+	}
+	return true
+}
+
+// assignIDs gives each driver entry of a filter a unique ID that is not in used, keeping the ones it has.
+func assignIDs(filter *Filter, entries []A.StaticFilter, used map[uint64]bool) error {
+	ids := make([]uint64, len(entries))
+	for i := range entries {
+		id := uint64(0)
+		if i == 0 && filter.UniqueFilterID != 0 {
+			id = filter.UniqueFilterID
+		} else if i < len(filter.entryIDs) && isGeneratedID(filter.entryIDs[i]) && !used[filter.entryIDs[i]] {
+			id = filter.entryIDs[i]
+		}
+		for id == 0 {
+			var random [4]byte
+			if _, err := rand.Read(random[:]); err != nil {
+				return fmt.Errorf("failed to generate a filter ID: %v", err)
+			}
+			id = generatedIDPrefix<<32 | uint64(binary.LittleEndian.Uint32(random[:]))&^companionIDFlag
+			if i > 0 {
+				id |= companionIDFlag
+			}
+			if used[id] {
+				id = 0
+			}
+		}
+		used[id] = true
+		ids[i] = id
+		entries[i].ValidFields |= A.FILTER_ID_VALID
+		entries[i].UniqueFilterID = id
+	}
+	filter.entryIDs = ids
+	return nil
+}
+
+const (
+	etherTypeIPv4 = 0x0800
+	etherTypeIPv6 = 0x86DD
+)
+
+var (
+	errInvalidAddress   = errors.New("invalid address or mask")
+	errMixedVersions    = errors.New("source and destination addresses are of different IP versions")
+	errDuplicateID      = errors.New("unique filter ID is already in use")
+	errUnsupportedLayer = errors.New("conditions loaded from the driver cannot be changed this way")
+)
+
+// networkSelectors returns the IP versions a filter with network conditions applies to. The driver matches
+// a single version per entry, so a filter that only sets the protocol needs an entry for each of them.
+func networkSelectors(filter *Filter) ([]uint32, error) {
 	var selector uint32
 	for _, address := range []net.IP{filter.SourceAddress.IP, filter.DestinationAddress.IP} {
 		if address == nil {
@@ -217,186 +520,258 @@ func networkSelector(filter *Filter) (uint32, error) {
 			version = A.IPV4
 		}
 		if selector != 0 && selector != version {
-			return 0, errors.New("source and destination addresses are of different IP versions")
+			return nil, errMixedVersions
 		}
 		selector = version
 	}
 
-	if selector == 0 {
-		selector = A.IPV4
-		if filter.EthernetType == etherTypeIPv6 {
-			selector = A.IPV6
-		}
+	switch {
+	case selector != 0:
+		return []uint32{selector}, nil
+	case filter.EthernetType == etherTypeIPv4:
+		return []uint32{A.IPV4}, nil
+	case filter.EthernetType == etherTypeIPv6:
+		return []uint32{A.IPV6}, nil
 	}
-
-	return selector, nil
+	return []uint32{A.IPV4, A.IPV6}, nil
 }
 
-var errInvalidAddress = errors.New("invalid address or mask")
-
-// toIPv4Filter builds the IPv4 part of a static filter.
-func toIPv4Filter(filter *Filter) (A.IPv4Filter, error) {
-	var ipv4 A.IPv4Filter
-
-	if filter.SourceAddress.IP != nil {
-		address := A.IPv4AddressFromIP(filter.SourceAddress)
-		if address == nil {
-			return ipv4, errInvalidAddress
+// setIPv4Conditions sets the conditions that differ from the loaded filter.
+func setIPv4Conditions(ipv4 *A.IPv4Filter, filter, loaded *Filter) error {
+	for _, address := range []struct {
+		flag        uint32
+		value, was  net.IPNet
+		destination *A.IPv4Address
+	}{
+		{A.IP_V4_FILTER_SRC_ADDRESS, filter.SourceAddress, loaded.SourceAddress, &ipv4.SourceAddress},
+		{A.IP_V4_FILTER_DEST_ADDRESS, filter.DestinationAddress, loaded.DestinationAddress, &ipv4.DestinationAddress},
+	} {
+		if ipv4.ValidFields&address.flag != 0 && sameNetwork(address.value, address.was) {
+			continue
 		}
-		ipv4.ValidFields |= A.IP_V4_FILTER_SRC_ADDRESS
-		ipv4.SourceAddress = *address
+		ipv4.ValidFields &^= address.flag
+		*address.destination = A.IPv4Address{}
+		if address.value.IP != nil {
+			converted := A.IPv4AddressFromIP(address.value)
+			if converted == nil {
+				return errInvalidAddress
+			}
+			ipv4.ValidFields |= address.flag
+			*address.destination = *converted
+		}
 	}
 
-	if filter.DestinationAddress.IP != nil {
-		address := A.IPv4AddressFromIP(filter.DestinationAddress)
-		if address == nil {
-			return ipv4, errInvalidAddress
-		}
-		ipv4.ValidFields |= A.IP_V4_FILTER_DEST_ADDRESS
-		ipv4.DestinationAddress = *address
-	}
-
-	if filter.Protocol > 0 {
-		ipv4.ValidFields |= A.IP_V4_FILTER_PROTOCOL
+	if filter.Protocol != loaded.Protocol || ipv4.ValidFields&A.IP_V4_FILTER_PROTOCOL == 0 {
+		ipv4.ValidFields &^= A.IP_V4_FILTER_PROTOCOL
 		ipv4.Protocol = filter.Protocol
+		if filter.Protocol > 0 {
+			ipv4.ValidFields |= A.IP_V4_FILTER_PROTOCOL
+		}
 	}
-
-	return ipv4, nil
+	return nil
 }
 
-// toIPv6Filter builds the IPv6 part of a static filter.
-func toIPv6Filter(filter *Filter) (A.IPv6Filter, error) {
-	var ipv6 A.IPv6Filter
-
-	if filter.SourceAddress.IP != nil {
-		address := A.IPv6AddressFromIP(filter.SourceAddress)
-		if address == nil {
-			return ipv6, errInvalidAddress
+// setIPv6Conditions sets the conditions that differ from the loaded filter.
+func setIPv6Conditions(ipv6 *A.IPv6Filter, filter, loaded *Filter) error {
+	for _, address := range []struct {
+		flag        uint32
+		value, was  net.IPNet
+		destination *A.IPv6Address
+	}{
+		{A.IP_V6_FILTER_SRC_ADDRESS, filter.SourceAddress, loaded.SourceAddress, &ipv6.SourceAddress},
+		{A.IP_V6_FILTER_DEST_ADDRESS, filter.DestinationAddress, loaded.DestinationAddress, &ipv6.DestinationAddress},
+	} {
+		if ipv6.ValidFields&address.flag != 0 && sameNetwork(address.value, address.was) {
+			continue
 		}
-		ipv6.ValidFields |= A.IP_V6_FILTER_SRC_ADDRESS
-		ipv6.SourceAddress = *address
+		ipv6.ValidFields &^= address.flag
+		*address.destination = A.IPv6Address{}
+		if address.value.IP != nil {
+			converted := A.IPv6AddressFromIP(address.value)
+			if converted == nil {
+				return errInvalidAddress
+			}
+			ipv6.ValidFields |= address.flag
+			*address.destination = *converted
+		}
 	}
 
-	if filter.DestinationAddress.IP != nil {
-		address := A.IPv6AddressFromIP(filter.DestinationAddress)
-		if address == nil {
-			return ipv6, errInvalidAddress
-		}
-		ipv6.ValidFields |= A.IP_V6_FILTER_DEST_ADDRESS
-		ipv6.DestinationAddress = *address
-	}
-
-	if filter.Protocol > 0 {
-		ipv6.ValidFields |= A.IP_V6_FILTER_PROTOCOL
+	if filter.Protocol != loaded.Protocol || ipv6.ValidFields&A.IP_V6_FILTER_PROTOCOL == 0 {
+		ipv6.ValidFields &^= A.IP_V6_FILTER_PROTOCOL
 		ipv6.Protocol = filter.Protocol
+		if filter.Protocol > 0 {
+			ipv6.ValidFields |= A.IP_V6_FILTER_PROTOCOL
+		}
 	}
-
-	return ipv6, nil
+	return nil
 }
 
-// toStaticFilter converts a Filter instance to a StaticFilterEntry.
-func toStaticFilter(filter *Filter) (*A.StaticFilter, error) {
+// toStaticFilters converts a filter to driver entries. There are two of them if the filter needs one for
+// each IP version. The conditions of a filter loaded from the driver are only touched where the filter has
+// been changed since, so that the ones a Filter cannot express are never lost.
+func toStaticFilters(filter *Filter) ([]A.StaticFilter, error) {
 	var staticFilter A.StaticFilter
+	loaded := &Filter{}
+	isNew := filter.StaticFilter == nil
+	if !isNew {
+		staticFilter = withoutStatistics(filter.StaticFilter)
+		loaded = fromStaticFilter(&staticFilter)
+	}
 	staticFilter.Adapter = filter.AdapterHandle
 
 	// Direction
-	switch filter.Direction {
-	case PacketDirectionIn:
-		staticFilter.DirectionFlags = A.PACKET_FLAG_ON_RECEIVE
-	case PacketDirectionOut:
-		staticFilter.DirectionFlags = A.PACKET_FLAG_ON_SEND
-	case PacketDirectionBoth:
-		staticFilter.DirectionFlags = A.PACKET_FLAG_ON_SEND | A.PACKET_FLAG_ON_RECEIVE
+	if isNew || filter.Direction != loaded.Direction {
+		switch filter.Direction {
+		case PacketDirectionIn:
+			staticFilter.DirectionFlags = A.PACKET_FLAG_ON_RECEIVE
+		case PacketDirectionOut:
+			staticFilter.DirectionFlags = A.PACKET_FLAG_ON_SEND
+		case PacketDirectionBoth:
+			staticFilter.DirectionFlags = A.PACKET_FLAG_ON_SEND | A.PACKET_FLAG_ON_RECEIVE
+		}
 	}
 
 	// Action
-	switch filter.Action {
-	case A.FilterActionPass:
-		staticFilter.FilterAction = A.FILTER_PACKET_PASS
-	case A.FilterActionDrop:
-		staticFilter.FilterAction = A.FILTER_PACKET_DROP
-	case A.FilterActionRedirect:
-		staticFilter.FilterAction = A.FILTER_PACKET_REDIRECT
-	case A.FilterActionPassRedirect:
-		staticFilter.FilterAction = A.FILTER_PACKET_PASS_RDR
-	case A.FilterActionDropRedirect:
-		staticFilter.FilterAction = A.FILTER_PACKET_DROP_RDR
+	if isNew || filter.Action != loaded.Action {
+		switch filter.Action {
+		case A.FilterActionPass:
+			staticFilter.FilterAction = A.FILTER_PACKET_PASS
+		case A.FilterActionDrop:
+			staticFilter.FilterAction = A.FILTER_PACKET_DROP
+		case A.FilterActionRedirect:
+			staticFilter.FilterAction = A.FILTER_PACKET_REDIRECT
+		case A.FilterActionPassRedirect:
+			staticFilter.FilterAction = A.FILTER_PACKET_PASS_RDR
+		case A.FilterActionDropRedirect:
+			staticFilter.FilterAction = A.FILTER_PACKET_DROP_RDR
+		}
 	}
 
 	// Data Link Layer
-	if filter.SourceMacAddress != nil || filter.DestinationMacAddress != nil || filter.EthernetType > 0 {
-		staticFilter.ValidFields |= A.DATA_LINK_LAYER_VALID
-		staticFilter.DataLinkFilter.Selector = A.ETH_802_3
+	if !bytes.Equal(filter.SourceMacAddress, loaded.SourceMacAddress) ||
+		!bytes.Equal(filter.DestinationMacAddress, loaded.DestinationMacAddress) || filter.EthernetType != loaded.EthernetType {
+		if staticFilter.ValidFields&A.DATA_LINK_LAYER_VALID != 0 && staticFilter.DataLinkFilter.Selector != A.ETH_802_3 {
+			return nil, errUnsupportedLayer
+		}
+		staticFilter.ValidFields &^= A.DATA_LINK_LAYER_VALID
+		staticFilter.DataLinkFilter = A.DataLinkLayerFilter{}
+		ethernet := &staticFilter.DataLinkFilter.Eth8023Filter
 
 		if srcHWAddr := filter.SourceMacAddress; srcHWAddr != nil {
-			staticFilter.DataLinkFilter.Eth8023Filter.ValidFields |= A.ETH_802_3_SRC_ADDRESS
-			copy(staticFilter.DataLinkFilter.Eth8023Filter.SourceAddress[:], srcHWAddr)
+			ethernet.ValidFields |= A.ETH_802_3_SRC_ADDRESS
+			copy(ethernet.SourceAddress[:], srcHWAddr)
 		}
-
 		if destHWAddr := filter.DestinationMacAddress; destHWAddr != nil {
-			staticFilter.DataLinkFilter.Eth8023Filter.ValidFields |= A.ETH_802_3_DEST_ADDRESS
-			copy(staticFilter.DataLinkFilter.Eth8023Filter.DestinationAddress[:], destHWAddr)
+			ethernet.ValidFields |= A.ETH_802_3_DEST_ADDRESS
+			copy(ethernet.DestinationAddress[:], destHWAddr)
 		}
-
 		if ethernetType := filter.EthernetType; ethernetType > 0 {
-			staticFilter.DataLinkFilter.Eth8023Filter.ValidFields |= A.ETH_802_3_PROTOCOL
-			staticFilter.DataLinkFilter.Eth8023Filter.Protocol = ethernetType
+			ethernet.ValidFields |= A.ETH_802_3_PROTOCOL
+			ethernet.Protocol = ethernetType
 		}
-	}
-
-	// Network Layer
-	if filter.SourceAddress.IP != nil || filter.DestinationAddress.IP != nil || filter.Protocol > 0 {
-		staticFilter.ValidFields |= A.NETWORK_LAYER_VALID
-
-		selector, err := networkSelector(filter)
-		if err != nil {
-			return nil, err
-		}
-		if selector == A.IPV4 {
-			ipv4, err := toIPv4Filter(filter)
-			if err != nil {
-				return nil, err
-			}
-			staticFilter.NetworkFilter.SetIPv4(ipv4)
-		} else {
-			ipv6, err := toIPv6Filter(filter)
-			if err != nil {
-				return nil, err
-			}
-			staticFilter.NetworkFilter.SetIPv6(ipv6)
+		if ethernet.ValidFields != 0 {
+			staticFilter.ValidFields |= A.DATA_LINK_LAYER_VALID
+			staticFilter.DataLinkFilter.Selector = A.ETH_802_3
 		}
 	}
 
 	// Transport Layer
-	if filter.SourcePort != [2]uint16{} || filter.DestinationPort != [2]uint16{} {
-		staticFilter.ValidFields |= A.TRANSPORT_LAYER_VALID
-
+	if filter.SourcePort != loaded.SourcePort || filter.DestinationPort != loaded.DestinationPort {
 		var ports A.TCPUDPFilter
-		if filter.SourcePort != [2]uint16{} {
-			ports.ValidFields |= A.TCPUDP_SRC_PORT
+		if staticFilter.ValidFields&A.TRANSPORT_LAYER_VALID != 0 {
+			current := staticFilter.TransportFilter.GetTCPUDP()
+			if current == nil {
+				return nil, errUnsupportedLayer
+			}
+			ports = *current
+		}
+		if filter.SourcePort != loaded.SourcePort {
+			ports.ValidFields &^= A.TCPUDP_SRC_PORT
 			ports.SourcePort = A.PortRange{StartRange: filter.SourcePort[0], EndRange: filter.SourcePort[1]}
+			if filter.SourcePort != [2]uint16{} {
+				ports.ValidFields |= A.TCPUDP_SRC_PORT
+			}
 		}
-		if filter.DestinationPort != [2]uint16{} {
-			ports.ValidFields |= A.TCPUDP_DEST_PORT
+		if filter.DestinationPort != loaded.DestinationPort {
+			ports.ValidFields &^= A.TCPUDP_DEST_PORT
 			ports.DestinationPort = A.PortRange{StartRange: filter.DestinationPort[0], EndRange: filter.DestinationPort[1]}
+			if filter.DestinationPort != [2]uint16{} {
+				ports.ValidFields |= A.TCPUDP_DEST_PORT
+			}
 		}
-		staticFilter.TransportFilter.SetTCPUDP(ports)
+		staticFilter.ValidFields &^= A.TRANSPORT_LAYER_VALID
+		staticFilter.TransportFilter = A.TransportLayerFilter{}
+		if ports.ValidFields != 0 {
+			staticFilter.ValidFields |= A.TRANSPORT_LAYER_VALID
+			staticFilter.TransportFilter.SetTCPUDP(ports)
+		}
 	}
 
-	if filter.ProcessID != 0 {
-		staticFilter.ValidFields |= A.PROCESS_ID_VALID
+	if isNew || filter.ProcessID != loaded.ProcessID {
+		staticFilter.ValidFields &^= A.PROCESS_ID_VALID
 		staticFilter.ProcessID = filter.ProcessID
+		if filter.ProcessID != 0 {
+			staticFilter.ValidFields |= A.PROCESS_ID_VALID
+		}
 	}
+	staticFilter.ValidFields &^= A.FILTER_ID_VALID
+	staticFilter.UniqueFilterID = filter.UniqueFilterID
 	if filter.UniqueFilterID != 0 {
 		staticFilter.ValidFields |= A.FILTER_ID_VALID
-		staticFilter.UniqueFilterID = filter.UniqueFilterID
 	}
 
-	return &staticFilter, nil
+	// Network Layer. The EtherType can select the IP version too, see networkSelectors.
+	if filter.EthernetType == loaded.EthernetType && sameNetwork(filter.SourceAddress, loaded.SourceAddress) &&
+		sameNetwork(filter.DestinationAddress, loaded.DestinationAddress) && filter.Protocol == loaded.Protocol {
+		return []A.StaticFilter{staticFilter}, nil
+	}
+
+	network := staticFilter.NetworkFilter
+	if staticFilter.ValidFields&A.NETWORK_LAYER_VALID == 0 {
+		network = A.NetworkLayerFilter{}
+	} else if network.Selector != A.IPV4 && network.Selector != A.IPV6 {
+		return nil, errUnsupportedLayer
+	}
+	staticFilter.ValidFields &^= A.NETWORK_LAYER_VALID
+	staticFilter.NetworkFilter = A.NetworkLayerFilter{}
+	if filter.SourceAddress.IP == nil && filter.DestinationAddress.IP == nil && filter.Protocol == 0 {
+		return []A.StaticFilter{staticFilter}, nil
+	}
+
+	selectors, err := networkSelectors(filter)
+	if err != nil {
+		return nil, err
+	}
+	var staticFilters []A.StaticFilter
+	for _, selector := range selectors {
+		entry := staticFilter
+		entry.ValidFields |= A.NETWORK_LAYER_VALID
+		if selector == A.IPV4 {
+			var ipv4 A.IPv4Filter
+			if current := network.GetIPv4(); current != nil {
+				ipv4 = *current
+			}
+			if err := setIPv4Conditions(&ipv4, filter, loaded); err != nil {
+				return nil, err
+			}
+			entry.NetworkFilter.SetIPv4(ipv4)
+		} else {
+			var ipv6 A.IPv6Filter
+			if current := network.GetIPv6(); current != nil {
+				ipv6 = *current
+			}
+			if err := setIPv6Conditions(&ipv6, filter, loaded); err != nil {
+				return nil, err
+			}
+			entry.NetworkFilter.SetIPv6(ipv6)
+		}
+		staticFilters = append(staticFilters, entry)
+	}
+	return staticFilters, nil
 }
 
-// fromStaticFilter converts a StaticFilterEntry to a Filter instance.
-func (f *StaticFilters) fromStaticFilter(staticFilter *A.StaticFilter) *Filter {
+// fromStaticFilter converts a driver entry to a Filter instance.
+func fromStaticFilter(staticFilter *A.StaticFilter) *Filter {
 	var filter Filter
 	filter.AdapterHandle = staticFilter.Adapter
 
@@ -429,10 +804,10 @@ func (f *StaticFilters) fromStaticFilter(staticFilter *A.StaticFilter) *Filter {
 	if staticFilter.ValidFields&A.DATA_LINK_LAYER_VALID != 0 {
 		if staticFilter.DataLinkFilter.Selector == A.ETH_802_3 {
 			if staticFilter.DataLinkFilter.Eth8023Filter.ValidFields&A.ETH_802_3_SRC_ADDRESS != 0 {
-				filter.SourceMacAddress = staticFilter.DataLinkFilter.Eth8023Filter.SourceAddress[:]
+				filter.SourceMacAddress = append(net.HardwareAddr(nil), staticFilter.DataLinkFilter.Eth8023Filter.SourceAddress[:]...)
 			}
 			if staticFilter.DataLinkFilter.Eth8023Filter.ValidFields&A.ETH_802_3_DEST_ADDRESS != 0 {
-				filter.DestinationMacAddress = staticFilter.DataLinkFilter.Eth8023Filter.DestinationAddress[:]
+				filter.DestinationMacAddress = append(net.HardwareAddr(nil), staticFilter.DataLinkFilter.Eth8023Filter.DestinationAddress[:]...)
 			}
 			if staticFilter.DataLinkFilter.Eth8023Filter.ValidFields&A.ETH_802_3_PROTOCOL != 0 {
 				filter.EthernetType = staticFilter.DataLinkFilter.Eth8023Filter.Protocol
@@ -462,6 +837,15 @@ func (f *StaticFilters) fromStaticFilter(staticFilter *A.StaticFilter) *Filter {
 		} else if staticFilter.NetworkFilter.Selector == A.IPV6 && staticFilter.NetworkFilter.GetIPv6().ValidFields&A.IP_V6_FILTER_PROTOCOL != 0 {
 			filter.Protocol = staticFilter.NetworkFilter.GetIPv6().Protocol
 		}
+
+		// Without an address nothing else tells that the entry applies to a single IP version.
+		if filter.SourceAddress.IP == nil && filter.DestinationAddress.IP == nil {
+			if staticFilter.NetworkFilter.Selector == A.IPV4 && filter.EthernetType != etherTypeIPv4 {
+				filter.SourceAddress = net.IPNet{IP: net.IPv4(0, 0, 0, 0), Mask: net.CIDRMask(0, 32)}
+			} else if staticFilter.NetworkFilter.Selector == A.IPV6 && filter.EthernetType != etherTypeIPv6 {
+				filter.SourceAddress = net.IPNet{IP: make(net.IP, net.IPv6len), Mask: net.CIDRMask(0, 128)}
+			}
+		}
 	}
 
 	// Transport Layer
@@ -480,7 +864,10 @@ func (f *StaticFilters) fromStaticFilter(staticFilter *A.StaticFilter) *Filter {
 		filter.ProcessID = staticFilter.ProcessID
 	}
 	if staticFilter.ValidFields&A.FILTER_ID_VALID != 0 {
-		filter.UniqueFilterID = staticFilter.UniqueFilterID
+		filter.entryIDs = []uint64{staticFilter.UniqueFilterID}
+		if !isGeneratedID(staticFilter.UniqueFilterID) {
+			filter.UniqueFilterID = staticFilter.UniqueFilterID
+		}
 	}
 
 	filter.StaticFilter = staticFilter
