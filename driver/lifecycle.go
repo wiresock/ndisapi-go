@@ -18,6 +18,7 @@ var (
 	errNotStopped     = errors.New("filter is not stopped")
 	errNotRunning     = errors.New("filter is not running")
 	errInvalidAdapter = errors.New("adapter index is out of range")
+	errNoAdapters     = errors.New("no network adapters to filter")
 )
 
 // The filter state is shared by the caller and the worker goroutines, so it must only be accessed

@@ -26,7 +26,8 @@ type fakeDriver struct {
 	sections    []unsafe.Pointer
 	toAdapter   int
 	toMstcp     int
-	failCode    uint32 // this request fails
+	failCode    uint32   // this request fails
+	failAdapter A.Handle // if set, only SET_ADAPTER_MODE requests for this adapter fail
 	invalidSize int
 }
 
@@ -64,7 +65,8 @@ func (d *fakeDriver) deviceIoControl(_ windows.Handle, code uint32, in *byte, si
 	d.Lock()
 	defer d.Unlock()
 
-	if d.failCode != 0 && code == d.failCode {
+	if d.failCode != 0 && code == d.failCode &&
+		(d.failAdapter == A.Handle{} || d.failAdapter == (*A.AdapterMode)(unsafe.Pointer(in)).AdapterHandle) {
 		return windows.ERROR_GEN_FAILURE
 	}
 
@@ -179,6 +181,12 @@ func (d *fakeDriver) mode(adapter A.Handle) uint32 {
 	d.Lock()
 	defer d.Unlock()
 	return d.modes[adapter]
+}
+
+func (d *fakeDriver) event(adapter A.Handle) windows.Handle {
+	d.Lock()
+	defer d.Unlock()
+	return d.events[adapter]
 }
 
 func eventually(t *testing.T, what string, condition func() bool) {

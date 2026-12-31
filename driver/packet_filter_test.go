@@ -198,6 +198,148 @@ func TestMultiFilterFollowsAdapterChanges(t *testing.T) {
 	closeInTime(t, filter)
 }
 
+func passMulti(A.Handle, *A.IntermediateBuffer) (A.FilterAction, *A.Handle) {
+	return A.FilterActionPass, nil
+}
+
+func newMultiFilter(t *testing.T, d *fakeDriver) *QueuedMultiInterfacePacketFilter {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	filter, err := NewQueuedMultiInterfacePacketFilter(ctx, &A.NdisApi{}, d.adapterList(), passMulti, passMulti)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filter
+}
+
+func (d *fakeDriver) expectModes(t *testing.T, want ...uint32) {
+	t.Helper()
+	for i, mode := range want {
+		if got := d.mode(A.Handle{'0' + byte(i)}); got != mode {
+			t.Errorf("mode of adapter %d = %d, want %d", i, got, mode)
+		}
+	}
+}
+
+func TestMultiFilterStartsOnRequestedAdapters(t *testing.T) {
+	d := newFakeDriver(t, "adapter0", "adapter1", "adapter2")
+	filter := newMultiFilter(t, d)
+	for _, test := range []struct {
+		configured string
+		indexes    []uint32
+		modes      []uint32
+	}{
+		{"", []uint32{0}, []uint32{tunnelMode, 0, 0}},
+		{"", []uint32{1}, []uint32{0, tunnelMode, 0}},
+		{"", nil, []uint32{tunnelMode, tunnelMode, tunnelMode}},
+		{"adapter2", nil, []uint32{0, 0, tunnelMode}},
+		{"adapter2", []uint32{0, 0}, []uint32{tunnelMode, 0, tunnelMode}},
+	} {
+		if test.configured != "" {
+			if err := filter.FilterNetworkAdapter(test.configured); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := filter.StartFilter(test.indexes...); err != nil {
+			t.Fatal(err)
+		}
+		d.expectModes(t, test.modes...)
+		closeInTime(t, filter)
+		d.expectModes(t, 0, 0, 0)
+		if test.configured != "" {
+			filter.UnfilterNetworkAdapter(test.configured)
+		}
+		if got := filter.GetFilteredAdapters(); len(got) != 0 {
+			t.Errorf("%v is still filtered", got)
+		}
+	}
+}
+
+func TestMultiFilterReportsFailedStart(t *testing.T) {
+	d := newFakeDriver(t, "adapter0", "adapter1")
+	filter := newMultiFilter(t, d)
+	fail := func(name string, indexes ...uint32) {
+		t.Helper()
+		if filter.StartFilter(indexes...) == nil {
+			t.Errorf("%s: start succeeded", name)
+		}
+		if filter.GetFilterState() != FilterStateStopped || len(filter.GetFilteredAdapters()) != 0 {
+			t.Errorf("%s: state = %v, adapters = %v", name, filter.GetFilterState(), filter.GetFilteredAdapters())
+		}
+		d.expectModes(t, 0, 0)
+	}
+
+	fail("invalid index", 0, 2)
+	fail("huge index", 1<<32-1)
+	d.failCode = A.IOCTL_NDISRD_SET_ADAPTER_MODE
+	fail("mode")
+	d.failCode = A.IOCTL_NDISRD_SET_EVENT
+	fail("event", 1)
+	d.failCode, d.failAdapter = A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.Handle{'1'}
+	fail("mode of the second adapter", 0, 1)
+
+	if err := filter.StartFilter(0); err != nil {
+		t.Fatal(err)
+	}
+	if filter.FilterNetworkAdapter("adapter1") == nil {
+		t.Error("adapter that cannot be filtered was accepted")
+	}
+	d.expectModes(t, tunnelMode, 0)
+	closeInTime(t, filter)
+
+	d.setAdapters()
+	filter.UnfilterNetworkAdapter("adapter1")
+	if err := filter.Reconfigure(); err != nil {
+		t.Fatal(err)
+	}
+	fail("no adapters")
+}
+
+func TestMultiFilterLeavesOtherAdaptersAlone(t *testing.T) {
+	d := newFakeDriver(t, "adapter0", "adapter1")
+	pass := func(A.Handle, *A.IntermediateBuffer) A.FilterAction { return A.FilterActionPass }
+	other, err := NewSimplePacketFilter(context.Background(), &A.NdisApi{}, d.adapterList(), pass, pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.StartFilter(1); err != nil {
+		t.Fatal(err)
+	}
+	defer closeInTime(t, other)
+	otherEvent := d.event(A.Handle{'1'})
+	expectOther := func(step string) {
+		t.Helper()
+		if d.mode(A.Handle{'1'}) != tunnelMode || d.event(A.Handle{'1'}) != otherEvent {
+			t.Fatalf("%s: the other filter was turned off", step)
+		}
+	}
+
+	filter := newMultiFilter(t, d)
+	d.setAdapters("adapter0", "adapter1", "adapter2")
+	if err := filter.adapterEvent.Signal(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the adapter list is updated", func() bool { return len(filter.GetInterfaceList()) == 3 })
+	expectOther("adapter change before the start")
+
+	if err := filter.StartFilter(0, 2); err != nil {
+		t.Fatal(err)
+	}
+	expectOther("start")
+	d.setAdapters("adapter0", "adapter1")
+	if err := filter.adapterEvent.Signal(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the removed adapter is released", func() bool { return d.mode(A.Handle{'2'}) == 0 })
+	if d.mode(testAdapter) != tunnelMode {
+		t.Error("remaining adapter is not filtered any more")
+	}
+	expectOther("adapter change")
+	closeInTime(t, filter)
+	expectOther("close")
+}
+
 func TestReadFastIOSection(t *testing.T) {
 	memory := make([]uint64, fastIOSize/8)
 	section := unsafe.Pointer(&memory[0])
