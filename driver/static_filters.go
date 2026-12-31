@@ -130,10 +130,11 @@ func (f *StaticFilters) InsertFilter(filter *Filter, position int) bool {
 	return true
 }
 
-// insertEntries puts entries in front of the first filter at or after position that the driver still has.
+// insertEntries puts entries in front of the first filter at or after position that the driver still has. It
+// fails if the driver has the filters before and after position in a different order than the list.
 func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bool {
-	// The driver only inserts by index, which is wrong if filters disappear after the table was read.
-	// This is rare, so the result is checked and the insertion is repeated if needed.
+	// The driver only inserts by index, which is wrong if a process exits or another application changes the
+	// table after it was read. This is rare, so the result is checked and the insertion is repeated if needed.
 	for attempt := 0; attempt < 5; attempt++ {
 		if attempt > 0 {
 			f.deleteEntries(entries)
@@ -142,7 +143,11 @@ func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bo
 		if err != nil {
 			return false
 		}
-		index := firstEntry(f.locate(table)[position:])
+		located := f.locate(table)
+		index := firstEntry(located[position:])
+		if index >= 0 && lastEntry(located[:position]) > index {
+			return false
+		}
 		for i := len(entries) - 1; i >= 0; i-- {
 			if index < 0 {
 				err = f.NdisApi.AddStaticFilterBack(&entries[len(entries)-1-i])
@@ -161,8 +166,11 @@ func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bo
 			f.deleteEntries(entries)
 			return false
 		}
+		located = f.locate(table)
+		first := findEntry(table, entries[0].UniqueFilterID)
 		last := findEntry(table, entries[len(entries)-1].UniqueFilterID)
-		if next := firstEntry(f.locate(table)[position:]); last >= 0 && (next < 0 || last < next) {
+		next := firstEntry(located[position:])
+		if first > lastEntry(located[:position]) && last >= first && (next < 0 || last < next) {
 			return true
 		}
 	}
@@ -415,6 +423,19 @@ func firstEntry(located [][]int) int {
 		}
 	}
 	return first
+}
+
+// lastEntry returns the highest of the located indexes or -1.
+func lastEntry(located [][]int) int {
+	last := -1
+	for _, entries := range located {
+		for _, index := range entries {
+			if index > last {
+				last = index
+			}
+		}
+	}
+	return last
 }
 
 func withoutStatistics(entry *A.StaticFilter) A.StaticFilter {

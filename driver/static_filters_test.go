@@ -316,6 +316,45 @@ func TestInsertFilterWhileProcessExits(t *testing.T) {
 	}
 }
 
+func TestInsertFilterWhileTableGrows(t *testing.T) {
+	for _, protocol := range []uint8{0, 17} {
+		table := &filterTable{}
+		filters := table.install(t)
+		addAll(t, filters, numbered(1), numbered(2), numbered(3))
+		grown := false
+		table.afterRead = func() {
+			if !grown {
+				grown = true
+				table.entries = append([]A.StaticFilter{foreignPorts(100)}, table.entries...)
+			}
+		}
+		inserted := numbered(9)
+		inserted.Protocol = protocol
+		if !filters.InsertFilter(&inserted, 1) {
+			t.Fatal("filter was not inserted")
+		}
+		filters.expect(t, 1, 9, 2, 3)
+		if protocol == 0 {
+			table.expect(t, 100, 1, 9, 2, 3)
+		} else {
+			table.expect(t, 100, 1, 9, 9, 2, 3)
+		}
+	}
+}
+
+func TestInsertFilterIntoReorderedTable(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	addAll(t, filters, numbered(1), numbered(2))
+	table.entries[0], table.entries[1] = table.entries[1], table.entries[0]
+	inserted := numbered(9)
+	if filters.InsertFilter(&inserted, 1) {
+		t.Error("filter was inserted although there is no right place for it")
+	}
+	table.expect(t, 2, 1)
+	filters.expect(t, 1, 2)
+}
+
 func TestAddFilterKeepsNothingOnFailure(t *testing.T) {
 	table := &filterTable{}
 	filters := table.install(t)
