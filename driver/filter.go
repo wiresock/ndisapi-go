@@ -32,7 +32,9 @@ type Filter struct {
 	// StaticFilters.Filters is not updated in this case until StaticFilters.Sync is called.
 	ProcessID uint64
 	// UniqueFilterID identifies the filter for StaticFilters.RemoveFilterById, unless it is zero. It must
-	// be unique. Values with 0x4E444753 in the upper half are reserved for filters without such an ID.
+	// be unique even if the highest bit is ignored, because that bit marks the IPv6 entry of a filter that
+	// applies to both IP versions. Values with 0x4E444753 in the upper half are reserved for filters without
+	// such an ID.
 	UniqueFilterID uint64
 
 	// entryIDs are the unique IDs of the driver entries of this filter.

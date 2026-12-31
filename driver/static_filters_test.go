@@ -363,6 +363,67 @@ func TestRemoveFilterById(t *testing.T) {
 	table.expect(t, 2)
 }
 
+func TestRemoveFilterByIdWithoutListEntry(t *testing.T) {
+	table := &filterTable{}
+	first := table.install(t)
+	both, single := numbered(1), numbered(2)
+	both.Protocol, both.UniqueFilterID = 17, 77
+	single.UniqueFilterID = 78
+	addAll(t, first, both, single, numbered(3))
+	companion := numbered(4)
+	companion.Protocol, companion.UniqueFilterID = 17, 78^companionIDFlag
+	if first.AddFilterBack(&companion) {
+		t.Error("filter was added although its second entry has an ID in use")
+	}
+	companion.Protocol = 0 // similar IDs do not make two filters one
+	addAll(t, first, companion)
+
+	// As if the application was restarted, without LoadTable.
+	restarted := &StaticFilters{NdisApi: first.NdisApi}
+	table.failCode = A.IOCTL_NDISRD_DELETE_FILTER_BY_ID
+	if restarted.RemoveFilterById(77) || restarted.RemoveFilterById(5) {
+		t.Error("failure was not reported")
+	}
+	table.failCode = 0
+	if !restarted.RemoveFilterById(77) {
+		t.Error("filter was not removed")
+	}
+	table.expect(t, 2, 3, 4)
+	if !restarted.RemoveFilterById(78) {
+		t.Error("filter was not removed")
+	}
+	table.expect(t, 3, 4)
+}
+
+func TestRemoveSplitFilterById(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	filter := numbered(1)
+	filter.Protocol, filter.UniqueFilterID = 17, 77
+	addAll(t, filters, filter, numbered(2))
+	// Another application puts an entry between the two of the filter.
+	table.entries = []A.StaticFilter{table.entries[0], foreignPorts(9), table.entries[1], table.entries[2]}
+	if _, err := filters.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	filters.expect(t, 1, 9, 1, 2)
+	if !filters.RemoveFilterById(77) {
+		t.Error("filter was not removed")
+	}
+	filters.expect(t, 9, 2)
+	table.expect(t, 9, 2)
+}
+
+// foreignPorts returns an entry like numbered, but without a unique ID.
+func foreignPorts(number uint16) A.StaticFilter {
+	filter := numbered(number)
+	entries, err := toStaticFilters(&filter)
+	if err != nil {
+		panic(err)
+	}
+	return entries[0]
+}
+
 func TestLoadAndStoreTable(t *testing.T) {
 	table := &filterTable{}
 	filters := table.install(t)
