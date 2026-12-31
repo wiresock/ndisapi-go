@@ -503,25 +503,37 @@ func TestChangedForeignFiltersAreNotWidened(t *testing.T) {
 	}
 }
 
-// Entries without a unique ID can only be removed by index.
-func TestRemoveForeignFilter(t *testing.T) {
-	table := &filterTable{entries: foreignEntries()}
-	table.entries[1].ValidFields |= A.PROCESS_ID_VALID
-	table.entries[1].ProcessID = 1234
+// Entries without a unique ID could only be removed by index, which is not safe: a process may exit, or
+// another application may change the table, right before the request.
+func TestRemoveFilterWithoutID(t *testing.T) {
+	bound := foreignEntries()
+	bound[0].ValidFields |= A.PROCESS_ID_VALID
+	bound[0].ProcessID = 1234
+	table := &filterTable{entries: bound}
 	filters := table.install(t)
 	if _, err := filters.LoadTable(); err != nil {
 		t.Fatal(err)
 	}
-	table.exit(1234)
-	table.entries[2].PacketsIn = 5
-	if !filters.RemoveFilter(3) { // the second one of two equal entries
-		t.Fatal("filter was not removed")
+	table.afterRead = func() { table.exit(1234) }
+	if filters.RemoveFilter(1) || len(filters.Filters) != 5 {
+		t.Error("filter was removed by its index")
 	}
-	want := foreignEntries()
-	if !reflect.DeepEqual(table.entries, []A.StaticFilter{want[0], want[2], want[4]}) {
-		t.Errorf("entries = %+v", table.entries)
+	if !reflect.DeepEqual(table.entries, foreignEntries()[1:]) {
+		t.Errorf("entries have changed: %+v", table.entries)
 	}
-	if !filters.RemoveFilter(1) || len(table.entries) != 3 {
-		t.Error("removing a filter that is gone changed the table")
+	if !filters.RemoveFilter(0) || len(filters.Filters) != 4 {
+		t.Error("filter that is gone was not removed from the list")
+	}
+
+	if err := filters.StoreTable(); err != nil {
+		t.Fatal(err)
+	}
+	if !filters.RemoveFilter(0) || len(filters.Filters) != 3 || len(table.entries) != 3 {
+		t.Error("filter was not removed after it was stored with an ID")
+	}
+	for i, want := range foreignEntries()[2:] {
+		if table.entries[i].NetworkFilter != want.NetworkFilter {
+			t.Errorf("entry %d was replaced", i)
+		}
 	}
 }

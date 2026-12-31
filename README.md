@@ -127,6 +127,7 @@ func main() {
 - Conditions that are not set in a `driver.Filter` match any packet, so a filter that only sets the protocol applies to both IPv4 and IPv6. The driver stores it as two entries. Set an address such as `0.0.0.0/0` or `::/0` to select one IP version.
 - The driver removes a filter with a `ProcessID` when that process exits. Call `StaticFilters.Sync` to drop such filters from the Go list. Adding, inserting and removing other filters works without it.
 - `LoadTable` followed by `StoreTable` keeps all conditions, including those that a `driver.Filter` cannot express, such as address ranges, TCP flags and ICMP types.
+- Filters are removed by their unique ID, which this library gives to every filter it stores. `RemoveFilter` fails for loaded filters of other applications that have no ID. Call `StoreTable` first to store them with one.
 
 ### Closing a packet filter
 

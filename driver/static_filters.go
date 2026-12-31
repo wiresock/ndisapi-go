@@ -17,7 +17,8 @@ import (
 //
 // The driver removes a filter with a ProcessID on its own when that process exits, and other applications
 // may change the table too. Filters is not updated in these cases, call Sync to do so. The filters are
-// tracked by their unique IDs, so changing or removing one of them never affects a different one.
+// tracked by their unique IDs, so changing or removing one of them never affects a different one. Filters
+// that LoadTable has found without such an ID cannot be removed until StoreTable has given them one.
 type StaticFilters struct {
 	*A.NdisApi
 	Filters []Filter
@@ -171,6 +172,10 @@ func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bo
 
 // RemoveFilter removes a filter at the specified position in the filter list. It also succeeds if the
 // driver does not have the filter any more.
+//
+// It fails for a filter that was loaded without a unique ID, that is one set by an application that does not
+// use such IDs. The driver could only remove it by its index, which may belong to a different filter by the
+// time of the request. Call StoreTable before to replace the table with one where all filters have an ID.
 func (f *StaticFilters) RemoveFilter(position int) bool {
 	if position < 0 || position >= len(f.Filters) {
 		return false
@@ -186,31 +191,19 @@ func (f *StaticFilters) RemoveFilter(position int) bool {
 // removeFromDriver removes all entries of a filter and reports whether none of them is left.
 func (f *StaticFilters) removeFromDriver(position int) bool {
 	ids := f.Filters[position].entryIDs
-	if len(ids) > 0 {
-		failed := false
-		for _, id := range ids {
-			if err := f.NdisApi.DeleteStaticFilterById(id); err != nil {
-				failed = true
-			}
+	removed := len(ids) > 0
+	for _, id := range ids {
+		if err := f.NdisApi.DeleteStaticFilterById(id); err != nil {
+			removed = false
 		}
-		if !failed {
-			return true
-		}
+	}
+	if removed {
+		return true
 	}
 
+	// It may be gone already, for example because its process has exited.
 	table, err := f.readTable()
-	if err != nil {
-		return false
-	}
-	entries := f.locate(table)[position]
-	if len(entries) == 0 {
-		return true // removed already, for example because its process has exited
-	}
-	if len(ids) > 0 {
-		return false
-	}
-	// Loaded from the driver without a unique ID, so that only the index is left to identify it.
-	return f.NdisApi.RemoveStaticFilter(uint32(entries[0])) == nil
+	return err == nil && len(f.locate(table)[position]) == 0
 }
 
 // RemoveFilterById removes the filter with the given UniqueFilterID.
@@ -226,7 +219,8 @@ func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
 	return f.NdisApi.DeleteStaticFilterById(uniqueFilterID) == nil
 }
 
-// RemoveFiltersIf removes filters from the list based on a predicate.
+// RemoveFiltersIf removes filters from the list based on a predicate. Filters that RemoveFilter fails to
+// remove stay in the list.
 func (f *StaticFilters) RemoveFiltersIf(predicate func(*Filter) bool) {
 	for i := 0; i < len(f.Filters); {
 		// RemoveFilter shifts the following filters, so the index only advances if nothing was removed.
@@ -263,8 +257,8 @@ func (f *StaticFilters) Sync() error {
 	return nil
 }
 
-// StoreTable replaces the filter table of the driver with the current filter list. Filters of processes
-// that have exited are stored again, unless they are dropped with Sync first.
+// StoreTable replaces the filter table of the driver with the current filter list, and gives every filter a
+// unique ID. Filters of processes that have exited are stored again, unless they are dropped with Sync first.
 func (f *StaticFilters) StoreTable() error {
 	// The driver refuses an empty table, it has to be reset instead.
 	if len(f.Filters) == 0 {
