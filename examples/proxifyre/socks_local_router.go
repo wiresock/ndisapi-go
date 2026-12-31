@@ -407,7 +407,7 @@ func (s *SocksLocalRouter) servers() []*TransparentProxy {
 
 // IsDriverLoaded checks if the NDIS driver is loaded.
 func (s *SocksLocalRouter) IsDriverLoaded() bool {
-	return s.IsDriverLoaded()
+	return s.NdisApi.IsDriverLoaded()
 }
 
 // AddSocks5Proxy adds a new SOCKS5 proxy to the router.
@@ -438,8 +438,8 @@ func (s *SocksLocalRouter) AddSocks5Proxy(endpoint *string) (int, error) {
 	s.staticFilter.AddFilterBack(&D.Filter{
 		Action:             A.FilterActionPass,
 		Direction:          D.PacketDirectionIn,
-		SourceAddress:      net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
-		DestinationAddress: net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
+		SourceAddress:      net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
+		DestinationAddress: net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
 		Protocol:           syscall.IPPROTO_TCP,
 		SourcePort:         [2]uint16{uint16(endpointPort), uint16(endpointPort)},
 	})
@@ -456,8 +456,8 @@ func (s *SocksLocalRouter) AddSocks5Proxy(endpoint *string) (int, error) {
 	s.staticFilter.AddFilterBack(&D.Filter{
 		Action:             A.FilterActionPass,
 		Direction:          D.PacketDirectionIn,
-		SourceAddress:      net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
-		DestinationAddress: net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
+		SourceAddress:      net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
+		DestinationAddress: net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
 		Protocol:           syscall.IPPROTO_UDP,
 		SourcePort:         [2]uint16{uint16(endpointPort), uint16(endpointPort)},
 	})
