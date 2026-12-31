@@ -4,6 +4,7 @@ package netlib
 
 import (
 	"fmt"
+	"strings"
 
 	"golang.org/x/sys/windows"
 
@@ -35,6 +36,9 @@ type NetworkAdapter struct {
 
 // NewNetworkAdapter constructs a NetworkAdapter instance using the provided parameters.
 func NewNetworkAdapter(api *A.NdisApi, adapterHandle A.Handle, macAddr MacAddress, internalName, friendlyName string, medium uint32, mtu uint16, packetEventHandle *windows.Handle) (*NetworkAdapter, error) {
+	// The name may come as is from the NUL-padded TcpAdapterList.
+	internalName = strings.TrimRight(internalName, "\x00")
+
 	adapter := &NetworkAdapter{
 		API:          api,
 		HardwareAddr: macAddr,
@@ -95,7 +99,7 @@ func (na *NetworkAdapter) SetPacketEvent() error {
 	return na.API.SetPacketEvent(na.CurrentMode.AdapterHandle, *na.packetEvent.Get())
 }
 
-// ResetPacketEvent submits the packet event into the driver.
+// ResetPacketEvent removes the packet event from the driver.
 func (na *NetworkAdapter) ResetPacketEvent() error {
 	return na.API.SetPacketEvent(na.CurrentMode.AdapterHandle, 0)
 }
@@ -120,7 +124,7 @@ func (na *NetworkAdapter) SetMode(flags uint32) error {
 
 // GetMode returns the current adapter mode.
 func (na *NetworkAdapter) GetMode() A.AdapterMode {
-	adapterMode := &A.AdapterMode{}
+	adapterMode := &A.AdapterMode{AdapterHandle: na.CurrentMode.AdapterHandle}
 	err := na.API.GetAdapterMode(adapterMode)
 	if err != nil {
 		fmt.Println(err)

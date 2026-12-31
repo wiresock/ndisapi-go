@@ -66,9 +66,9 @@ func main() {
 		api,
 		adapters,
 		func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction {
-			data := buffer.Buffer
+			data := buffer.Buffer[:buffer.Length]
 
-			packet := gopacket.NewPacket(data[:], layers.LayerTypeEthernet, gopacket.Default)
+			packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
 
 			ci := gopacket.CaptureInfo{
 				Timestamp:     time.Now(),
@@ -80,9 +80,9 @@ func main() {
 			return A.FilterActionPass
 		},
 		func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction {
-			data := buffer.Buffer
+			data := buffer.Buffer[:buffer.Length]
 
-			packet := gopacket.NewPacket(data[:], layers.LayerTypeEthernet, gopacket.Default)
+			packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
 
 			ci := gopacket.CaptureInfo{
 				Timestamp:     time.Now(),

@@ -42,7 +42,7 @@ func getUintptrFromBool(value bool) uintptr {
 // NotifyIpInterfaceChange registers for network interface change notifications.
 func NotifyIpInterfaceChange(callback IPInterfaceChangeCallback, callerContext uintptr, initialNotification bool) (windows.Handle, error) {
 	var handle windows.Handle
-	ret, _, err := procNotifyIpInterfaceChange.Call(
+	ret, _, _ := procNotifyIpInterfaceChange.Call(
 		uintptr(windows.AF_UNSPEC),
 		syscall.NewCallback(callback),
 		callerContext,
@@ -50,16 +50,16 @@ func NotifyIpInterfaceChange(callback IPInterfaceChangeCallback, callerContext u
 		uintptr(unsafe.Pointer(&handle)),
 	)
 	if ret != 0 {
-		return 0, err
+		return 0, syscall.Errno(ret)
 	}
 	return handle, nil
 }
 
 // CancelMibChangeNotify2 cancels the network interface change notifications.
 func CancelMibChangeNotify2(handle windows.Handle) error {
-	ret, _, err := procCancelMibChangeNotify2.Call(uintptr(handle))
+	ret, _, _ := procCancelMibChangeNotify2.Call(uintptr(handle))
 	if ret != 0 {
-		return err
+		return syscall.Errno(ret)
 	}
 	return nil
 }
