@@ -31,6 +31,7 @@ type QueuedMultiInterfacePacketFilter struct {
 	filterOutgoingPacket PacketFilterFunc
 	filterState          FilterState
 	networkInterfaces    []*N.NetworkAdapter
+	indexedAdapters      []string // the adapters that the indexes given to StartFilter refer to
 
 	filterAdapterList  []string                       // adapters filtered by the current run
 	configuredAdapters []string                       // adapters set by FilterNetworkAdapter, kept between runs
@@ -49,12 +50,15 @@ type QueuedMultiInterfacePacketFilter struct {
 	packetEvent  *A.SafeEvent
 }
 
-// NewQueuedMultiInterfacePacketFilter constructs a QueuedMultiInterfacePacketFilter.
+// NewQueuedMultiInterfacePacketFilter constructs a QueuedMultiInterfacePacketFilter. The adapters are those
+// that the indexes given to StartFilter refer to, until Reconfigure is called.
 func NewQueuedMultiInterfacePacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpAdapterList, in, out PacketFilterFunc) (*QueuedMultiInterfacePacketFilter, error) {
 	filter := &QueuedMultiInterfacePacketFilter{
 		ctx:      ctx,
 		NdisApi:  api,
 		adapters: adapters,
+
+		indexedAdapters: adapterNames(adapters),
 
 		filterIncomingPacket: in,
 		filterOutgoingPacket: out,
@@ -208,6 +212,15 @@ func (f *QueuedMultiInterfacePacketFilter) releaseAllAdapters() error {
 	return err
 }
 
+// adapterNames returns the names of the listed adapters without the NUL padding.
+func adapterNames(adapters *A.TcpAdapterList) []string {
+	var names []string
+	for i := 0; i < int(adapters.AdapterCount) && i < len(adapters.AdapterNameList); i++ {
+		names = append(names, strings.TrimRight(string(adapters.AdapterNameList[i][:]), "\x00"))
+	}
+	return names
+}
+
 func containsName(names []string, name string) bool {
 	for _, element := range names {
 		if element == name {
@@ -307,6 +320,8 @@ func (f *QueuedMultiInterfacePacketFilter) GetFilteredAdapters() []string {
 }
 
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
+// After that, the indexes given to StartFilter refer to the adapters that are available now, which are those
+// returned by GetTcpipBoundAdaptersInfo and GetInterfaceList.
 func (f *QueuedMultiInterfacePacketFilter) Reconfigure() error {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
@@ -318,7 +333,11 @@ func (f *QueuedMultiInterfacePacketFilter) Reconfigure() error {
 	f.Lock()
 	defer f.Unlock()
 
-	return f.refreshNetworkInterfaces()
+	if err := f.refreshNetworkInterfaces(); err != nil {
+		return err
+	}
+	f.indexedAdapters = adapterNames(f.adapters)
+	return nil
 }
 
 // refreshNetworkInterfaces queries the current adapter list from the driver.
@@ -337,6 +356,9 @@ func (f *QueuedMultiInterfacePacketFilter) refreshNetworkInterfaces() error {
 // StartFilter starts packet filtering on the adapters with the given indexes, in addition to those added by
 // FilterNetworkAdapter. If there are neither, all available adapters are used. The indexes only apply until
 // the filter is closed. If any of the adapters cannot be filtered, the filter is not started.
+//
+// The indexes refer to the list given to the constructor, or to the one of the last Reconfigure call. They
+// are not affected by adapters that are added or removed since, and an adapter that is gone is an error.
 func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint32) error {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
@@ -350,10 +372,18 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 
 	filterAdapterList := append([]string(nil), f.configuredAdapters...)
 	for _, idx := range filterAdapterIdx {
-		if uint64(idx) >= uint64(len(f.networkInterfaces)) {
+		if uint64(idx) >= uint64(len(f.indexedAdapters)) {
 			return errInvalidAdapter
 		}
-		filterAdapterList = addName(filterAdapterList, f.networkInterfaces[idx].InternalName)
+		name := f.indexedAdapters[idx]
+		available := false
+		for _, adapter := range f.networkInterfaces {
+			available = available || adapter.InternalName == name
+		}
+		if !available {
+			return fmt.Errorf("adapter %s is not available", name)
+		}
+		filterAdapterList = addName(filterAdapterList, name)
 	}
 	if len(filterAdapterList) == 0 {
 		for _, adapter := range f.networkInterfaces {
@@ -572,7 +602,8 @@ func (f *QueuedMultiInterfacePacketFilter) GetFilterState() FilterState {
 	return f.filterState.load()
 }
 
-// GetInterfaceList retrieves the list of all network interfaces available for packet filtering.
+// GetInterfaceList retrieves the list of all network interfaces available for packet filtering. It follows
+// adapter changes, so call Reconfigure first to use its indexes for StartFilter.
 func (f *QueuedMultiInterfacePacketFilter) GetInterfaceList() []*N.NetworkAdapter {
 	f.Lock()
 	defer f.Unlock()

@@ -258,6 +258,36 @@ func TestMultiFilterStartsOnRequestedAdapters(t *testing.T) {
 	}
 }
 
+// The list is updated in the background, which must not change the meaning of an index.
+func TestMultiFilterKeepsIndexesOnAdapterChange(t *testing.T) {
+	d := newFakeDriver(t, "adapter0", "adapter1", "adapter2")
+	filter := newMultiFilter(t, d)
+	d.setAdapters("adapter1", "adapter2", "adapter3")
+	if err := filter.adapterEvent.Signal(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the adapter list is updated", func() bool { return filter.GetInterfaceList()[0].InternalName == "adapter1" })
+
+	if err := filter.StartFilter(1); err != nil {
+		t.Fatal(err)
+	}
+	d.expectModes(t, 0, tunnelMode, 0, 0)
+	closeInTime(t, filter)
+	if filter.StartFilter(0) == nil {
+		t.Error("filter was started on an adapter that is gone")
+	}
+	d.expectModes(t, 0, 0, 0, 0)
+
+	if err := filter.Reconfigure(); err != nil {
+		t.Fatal(err)
+	}
+	if err := filter.StartFilter(1); err != nil {
+		t.Fatal(err)
+	}
+	d.expectModes(t, 0, 0, tunnelMode, 0)
+	closeInTime(t, filter)
+}
+
 func TestMultiFilterReportsFailedStart(t *testing.T) {
 	d := newFakeDriver(t, "adapter0", "adapter1")
 	filter := newMultiFilter(t, d)
@@ -396,7 +426,10 @@ func TestMultiFilterLeavesOtherAdaptersAlone(t *testing.T) {
 	eventually(t, "the adapter list is updated", func() bool { return len(filter.GetInterfaceList()) == 3 })
 	expectOther("adapter change before the start")
 
-	if err := filter.StartFilter(0, 2); err != nil {
+	if err := filter.FilterNetworkAdapter("adapter2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := filter.StartFilter(0); err != nil {
 		t.Fatal(err)
 	}
 	expectOther("start")
