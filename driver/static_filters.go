@@ -234,7 +234,9 @@ func (f *StaticFilters) deleteEntry(id uint64) bool {
 //
 // It fails for a filter that was loaded without a unique ID, that is one set by an application that does not
 // use such IDs. The driver could only remove it by its index, which may belong to a different filter by the
-// time of the request. Call StoreTable before to replace the table with one where all filters have an ID.
+// time of the request. It also fails if another filter in the driver has the same unique ID, because the driver
+// would remove both. Call LoadTable and StoreTable before to replace the table with one where every filter has an
+// ID of its own.
 func (f *StaticFilters) RemoveFilter(position int) bool {
 	if position < 0 || position >= len(f.Filters) {
 		return false
@@ -247,12 +249,36 @@ func (f *StaticFilters) RemoveFilter(position int) bool {
 	return true
 }
 
+// hasDuplicate reports whether the driver has several entries with one of the given unique IDs. It removes all of
+// them together, so none of them can be removed without the others. Generated IDs are not checked, because other
+// applications do not use the same ones.
+func (f *StaticFilters) hasDuplicate(ids []uint64) (bool, error) {
+	for _, id := range ids {
+		if isGeneratedID(id) {
+			continue
+		}
+		table, err := f.readTable()
+		if err != nil {
+			return false, err
+		}
+		for i := findEntry(table, id) + 1; i > 0 && i < len(table.StaticFilters); i++ {
+			if entry := &table.StaticFilters[i]; entry.ValidFields&A.FILTER_ID_VALID != 0 && entry.UniqueFilterID == id {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // removeFromDriver removes all entries of a filter and reports whether none of them is left.
 func (f *StaticFilters) removeFromDriver(position int) bool {
 	ids := f.Filters[position].entryIDs
 	if len(ids) == 0 {
 		table, err := f.readTable()
 		return err == nil && len(f.locate(table)[position]) == 0
+	}
+	if duplicate, err := f.hasDuplicate(ids); err != nil || duplicate {
+		return false
 	}
 	for i := len(ids) - 1; i >= 0; i-- {
 		if !f.deleteEntry(ids[i]) {
@@ -264,7 +290,7 @@ func (f *StaticFilters) removeFromDriver(position int) bool {
 
 // RemoveFilterById removes the filter with the given UniqueFilterID, including one of which only a part is
 // left. The filter does not have to be in the list, for example if it was added before the application was
-// restarted.
+// restarted. Like RemoveFilter, it fails if several filters in the driver have this ID.
 func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
 	if uniqueFilterID == 0 {
 		return false
@@ -281,13 +307,21 @@ func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
 		}
 	}
 
+	if duplicate, err := f.hasDuplicate(ids); err != nil || duplicate {
+		return false
+	}
+
 	found := false
 	removed := make(map[uint64]bool)
 	for i := 0; i < len(f.Filters); {
 		filter := &f.Filters[i]
-		// The second entry is a filter of its own if the table was loaded without the first one next to it.
-		isCompanion := len(ids) > 1 && len(filter.entryIDs) == 1 && filter.entryIDs[0] == ids[1]
-		if filter.UniqueFilterID != uniqueFilterID && !isCompanion {
+		// A generated ID is only known from the driver entries. The second entry is a filter of its own if the
+		// table was loaded without the first one next to it.
+		matches := filter.UniqueFilterID == uniqueFilterID
+		for _, id := range filter.entryIDs {
+			matches = matches || id == uniqueFilterID || len(ids) > 1 && id == ids[1]
+		}
+		if !matches {
 			i++
 			continue
 		}
@@ -351,6 +385,7 @@ func (f *StaticFilters) Sync() error {
 
 // StoreTable replaces the filter table of the driver with the current filter list, and gives every filter a
 // unique ID. Filters of processes that have exited are stored again, unless they are dropped with Sync first.
+// If loaded filters have conflicting IDs, which the driver allows, only one of them keeps its ID.
 func (f *StaticFilters) StoreTable() error {
 	// The driver refuses an empty table, it has to be reset instead.
 	if len(f.Filters) == 0 {
@@ -365,7 +400,11 @@ func (f *StaticFilters) StoreTable() error {
 	for i := range filters {
 		if id := filters[i].UniqueFilterID; id != 0 {
 			if used[id] {
-				return fmt.Errorf("invalid filter %d: %v", i, errDuplicateID)
+				if !filters[i].hasLoadedID() {
+					return fmt.Errorf("invalid filter %d: %v", i, errDuplicateID)
+				}
+				filters[i].UniqueFilterID, filters[i].entryIDs = 0, nil
+				continue
 			}
 			if id&companionIDFlag != 0 && filters[i].StaticFilter == nil {
 				return fmt.Errorf("invalid filter %d: %v", i, errReservedID)
@@ -380,8 +419,13 @@ func (f *StaticFilters) StoreTable() error {
 		if err != nil {
 			return fmt.Errorf("invalid filter %d: %v", i, err)
 		}
-		if err := assignIDs(&filters[i], entries, used); err != nil {
-			return err
+		err = assignIDs(&filters[i], entries, used)
+		if err == errDuplicateID && filters[i].hasLoadedID() {
+			filters[i].UniqueFilterID, filters[i].entryIDs = 0, nil
+			err = assignIDs(&filters[i], entries, used)
+		}
+		if err != nil {
+			return fmt.Errorf("invalid filter %d: %v", i, err)
 		}
 		table.StaticFilters = append(table.StaticFilters, entries...)
 	}
@@ -393,6 +437,11 @@ func (f *StaticFilters) StoreTable() error {
 	f.Filters = filters
 
 	return nil
+}
+
+// hasLoadedID reports whether the filter still has the unique ID it was loaded with.
+func (f *Filter) hasLoadedID() bool {
+	return f.StaticFilter != nil && len(f.entryIDs) > 0 && f.entryIDs[0] == f.UniqueFilterID
 }
 
 // LoadTable loads the filter table from the driver. An empty table is not an error.

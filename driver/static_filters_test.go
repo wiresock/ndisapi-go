@@ -326,6 +326,90 @@ func TestFiltersOfExitedProcesses(t *testing.T) {
 	table.expect(t, 3, 4)
 }
 
+func foreignWithID(number uint16, id uint64) A.StaticFilter {
+	entry := foreignPorts(number)
+	entry.ValidFields |= A.FILTER_ID_VALID
+	entry.UniqueFilterID = id
+	return entry
+}
+
+// The driver removes all entries with an ID at once, including those of other applications.
+func TestRemoveFilterWithDuplicateID(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	mine, both := numbered(1), numbered(2)
+	mine.UniqueFilterID = 5
+	both.Protocol, both.UniqueFilterID = 17, 6
+	addAll(t, filters, mine, both)
+	table.entries = append(table.entries, foreignWithID(100, 5), foreignWithID(101, 6))
+	want := append([]A.StaticFilter(nil), table.entries...)
+
+	restarted := &StaticFilters{NdisApi: filters.NdisApi}
+	if filters.RemoveFilter(0) || filters.RemoveFilter(1) || filters.RemoveFilterById(5) || restarted.RemoveFilterById(5) {
+		t.Error("filter was removed together with one of another application")
+	}
+	if !reflect.DeepEqual(table.entries, want) || len(filters.Filters) != 2 {
+		t.Error("the filters were changed")
+	}
+
+	if _, err := filters.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := filters.StoreTable(); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.entries) != len(want) || table.entries[0].UniqueFilterID != 5 {
+		t.Error("the first filter with the ID did not keep it")
+	}
+	if len(filters.Filters) != 4 || !filters.RemoveFilterById(6) || !filters.RemoveFilter(0) {
+		t.Error("filter was not removed after storing the table")
+	}
+	filters.expect(t, 100, 101)
+	table.expect(t, 100, 101)
+
+	// Without loading them from the driver, two filters with the same ID are a mistake of the caller.
+	if filters.Filters = []Filter{mine, mine}; filters.StoreTable() == nil {
+		t.Error("filters with the same ID were stored")
+	}
+}
+
+func TestStoreTableWithConflictingCompanionID(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	both := numbered(2)
+	both.Protocol, both.UniqueFilterID = 17, 6
+	addAll(t, filters, both)
+	table.entries = append(table.entries, foreignWithID(100, 6|companionIDFlag))
+	if _, err := filters.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := filters.StoreTable(); err != nil {
+		t.Fatal(err)
+	}
+	if !filters.RemoveFilter(0) {
+		t.Error("filter was not removed")
+	}
+	table.expect(t, 100)
+}
+
+func TestRemoveFilterByGeneratedID(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	both := numbered(2)
+	both.Protocol = 17
+	addAll(t, filters, numbered(1), both, numbered(3))
+	for _, index := range []int{1, 0} { // the IPv4 entry of the second filter, then the first filter
+		if !filters.RemoveFilterById(table.entries[index].UniqueFilterID) {
+			t.Error("filter was not removed")
+		}
+	}
+	filters.expect(t, 3)
+	if err := filters.StoreTable(); err != nil {
+		t.Fatal(err)
+	}
+	table.expect(t, 3)
+}
+
 func TestInsertFilterWhileProcessExits(t *testing.T) {
 	table := &filterTable{}
 	filters := table.install(t)

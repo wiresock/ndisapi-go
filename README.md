@@ -145,10 +145,11 @@ func main() {
 - `LoadTable` followed by `StoreTable` keeps all conditions, including those that a `driver.Filter` cannot express, such as address ranges, TCP flags and ICMP types.
 - Filters are removed by their unique ID, which this library gives to every filter it stores. `RemoveFilter` fails for loaded filters of other applications that have no ID. Call `StoreTable` first to store them with one.
 - A `UniqueFilterID` must be unique among all filters in the driver, including those of other applications. Adding a filter with an ID that is in use fails. An application can remove its filters with `RemoveFilterById` after a restart, before it adds them again.
+- If another application adds a filter with the same ID later, `RemoveFilter` and `RemoveFilterById` fail, because the driver would remove both filters. Calling `LoadTable` and then `StoreTable` gives every filter an ID of its own.
 
 ### Closing a packet filter
 
-Call `Close` on a packet filter before closing the `NdisApi` instance, so that the adapter returns to its normal mode. The filter also closes itself when the context given to its constructor is canceled.
+Call `Close` on a packet filter before closing the `NdisApi` instance, so that the adapter returns to its normal mode. If the instance was closed first, the traffic of the adapter is blocked until the filter is closed as well. The filter also closes itself when the context given to its constructor is canceled.
 
 An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. Call `Close` again to retry.
 
