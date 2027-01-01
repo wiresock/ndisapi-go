@@ -145,13 +145,16 @@ func main() {
 - `LoadTable` followed by `StoreTable` keeps all conditions, including those that a `driver.Filter` cannot express, such as address ranges, TCP flags and ICMP types.
 - Filters are removed by their unique ID, which this library gives to every filter it stores. `RemoveFilter` fails for loaded filters of other applications that have no ID. Call `StoreTable` first to store them with one.
 - A `UniqueFilterID` must be unique among all filters in the driver, including those of other applications. Adding a filter with an ID that is in use fails. An application can remove its filters with `RemoveFilterById` after a restart, before it adds them again.
-- If another application adds a filter with the same ID later, `RemoveFilter` and `RemoveFilterById` fail, because the driver would remove both filters. Calling `LoadTable` and then `StoreTable` gives every filter an ID of its own.
+- If another application adds a filter with the same ID later, `RemoveFilter` and `RemoveFilterById` fail, because the driver would remove both filters. To remove yours, call `LoadTable` and `StoreTable`, which gives every filter an ID of its own, find your filter in `Filters` by its conditions, and pass its position to `RemoveFilter`. Do not use `RemoveFilterById` in this case, because the other filter may be the one that has kept the ID.
+- Before a filter is removed, its conditions are compared with what the driver has under its ID. The driver cannot do both in one step, so a filter that another application adds with the same ID at this very moment may be removed instead.
 
 ### Closing a packet filter
 
 Call `Close` on a packet filter before closing the `NdisApi` instance, so that the adapter returns to its normal mode. If the instance was closed first, the traffic of the adapter is blocked until the filter is closed as well. The filter also closes itself when the context given to its constructor is canceled.
 
-An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. Call `Close` again to retry.
+An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. Call `Close` again to retry. The same applies to an adapter that was removed, if the driver neither accepts the reset nor tells that it does not know the adapter any more.
+
+Use only one packet filter for an adapter at a time, also across applications. The driver has a single mode and packet event for each adapter, so a second filter would replace those of the first one.
 
 ## Documentation
 
