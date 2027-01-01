@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	_ "net/http/pprof"
 
@@ -210,14 +211,31 @@ func main() {
 		return
 	}
 
-	filter.StartFilter(adapterIndex)
-	defer filter.Close()
+	if err := filter.StartFilter(adapterIndex); err != nil {
+		log.Println(fmt.Errorf("Failed to start the filter: %v", err))
+		return
+	}
+	defer closeFilter(filter)
 
 	localProxy.Start(ctx)
 	{
 		osSignals := make(chan os.Signal, 1)
 		signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
 		<-osSignals
+		signal.Stop(osSignals) // the next one ends the program, even if the filter cannot be closed
+	}
+}
+
+// closeFilter tries until the filter has stopped: if the program ends while the adapter is still filtered, nobody
+// reads its packets any more, and its traffic is blocked.
+func closeFilter(filter D.PacketFilter) {
+	for {
+		err := filter.Close()
+		if err == nil || filter.GetFilterState() != D.FilterStateRunning {
+			return
+		}
+		log.Printf("Failed to close the filter, trying again: %v", err)
+		time.Sleep(time.Second)
 	}
 }
 
