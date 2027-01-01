@@ -39,6 +39,41 @@ func TestSockaddrLayout(t *testing.T) {
 	}
 }
 
+func TestNetworkAdapterReportsFailedClose(t *testing.T) {
+	previous := winio.DeviceIoControl
+	t.Cleanup(func() { winio.DeviceIoControl = previous })
+	var failCode uint32
+	var codes []uint32
+	winio.DeviceIoControl = func(_ windows.Handle, code uint32, _ *byte, _ uint32, _ *byte, _ uint32, _ *uint32, _ *windows.Overlapped) error {
+		if code == failCode {
+			return windows.ERROR_GEN_FAILURE
+		}
+		codes = append(codes, code)
+		return nil
+	}
+	adapter, err := NewNetworkAdapter(&A.NdisApi{}, A.Handle{1}, MacAddress{}, "name", "name", 0, 1500, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.SetMode(3); err != nil {
+		t.Fatal(err)
+	}
+
+	// The event must stay set as long as the mode is.
+	codes, failCode = nil, A.IOCTL_NDISRD_SET_ADAPTER_MODE
+	if adapter.Close() == nil || adapter.CurrentMode.Flags != 3 || len(codes) != 0 {
+		t.Errorf("mode = %d, requests = %#x", adapter.CurrentMode.Flags, codes)
+	}
+	failCode = A.IOCTL_NDISRD_SET_EVENT
+	if adapter.Close() == nil {
+		t.Error("failure was not reported")
+	}
+	failCode = 0
+	if err := adapter.Close(); err != nil || adapter.CurrentMode.Flags != 0 {
+		t.Errorf("mode = %d, err = %v", adapter.CurrentMode.Flags, err)
+	}
+}
+
 func TestNetworkAdapterQueriesItsOwnMode(t *testing.T) {
 	handle := A.Handle{1, 2}
 	previous := winio.DeviceIoControl

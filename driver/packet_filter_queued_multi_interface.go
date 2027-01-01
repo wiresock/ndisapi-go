@@ -33,9 +33,9 @@ type QueuedMultiInterfacePacketFilter struct {
 	networkInterfaces    []*N.NetworkAdapter
 	indexedAdapters      []string // the adapters that the indexes given to StartFilter refer to
 
-	filterAdapterList  []string                       // adapters filtered by the current run
+	filterAdapterList  []string                       // adapters to be filtered by the current run
 	configuredAdapters []string                       // adapters set by FilterNetworkAdapter, kept between runs
-	activeAdapters     map[A.Handle]*N.NetworkAdapter // adapters this filter has changed and not restored yet
+	activeAdapters     map[A.Handle]*N.NetworkAdapter // adapters in the tunnel mode, always empty if stopped
 
 	wg        sync.WaitGroup
 	cancel    context.CancelFunc
@@ -104,8 +104,8 @@ func NewQueuedMultiInterfacePacketFilter(ctx context.Context, api *A.NdisApi, ad
 }
 
 // UpdateAdaptersFilterState applies the filter list to the network adapters. Adapters that this filter
-// does not use are left alone, because another filter may be using them. If the filter is not running, it
-// retries to restore the adapters that could not be restored before.
+// does not use are left alone, because another filter may be using them. It also retries to restore the
+// adapters for which this has failed before.
 func (f *QueuedMultiInterfacePacketFilter) UpdateAdaptersFilterState() error {
 	f.Lock()
 	defer f.Unlock()
@@ -114,20 +114,19 @@ func (f *QueuedMultiInterfacePacketFilter) UpdateAdaptersFilterState() error {
 
 // updateAdapters requires the lock to be held. It goes through all adapters and returns the first error.
 func (f *QueuedMultiInterfacePacketFilter) updateAdapters() error {
-	state := f.filterState.load()
-	filtering := state == FilterStateStarting || state == FilterStateRunning
-
 	var firstErr error
+	available := make(map[A.Handle]string)
 	for _, adapter := range f.networkInterfaces {
-		if !filtering || !containsName(f.filterAdapterList, adapter.InternalName) {
+		available[adapter.GetAdapter()] = adapter.InternalName
+		if !containsName(f.filterAdapterList, adapter.InternalName) {
 			continue
 		}
 		if err := f.activateAdapter(adapter); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	err := f.releaseAdapters(func(adapter *N.NetworkAdapter) bool {
-		return !filtering || f.currentName(adapter.GetAdapter()) != adapter.InternalName || !containsName(f.filterAdapterList, adapter.InternalName)
+	err := f.restoreAdapters(func(adapter *N.NetworkAdapter) bool {
+		return !containsName(f.filterAdapterList, adapter.InternalName) || available[adapter.GetAdapter()] != adapter.InternalName
 	})
 	if firstErr == nil {
 		firstErr = err
@@ -145,80 +144,32 @@ func (f *QueuedMultiInterfacePacketFilter) activateAdapter(adapter *N.NetworkAda
 		mode |= A.MSTCP_FLAG_RECV_TUNNEL
 	}
 
-	// The event goes first so that no packet can be queued unnoticed.
-	err := adapter.SetPacketEvent()
-	if err == nil {
-		if err = adapter.SetMode(mode); err != nil && f.activeAdapters[adapter.GetAdapter()] == nil &&
-			adapter.ResetPacketEvent() != nil {
-			f.activeAdapters[adapter.GetAdapter()] = adapter // still has the event
-		}
+	// The list of interfaces is recreated on adapter changes, but the mode is still set.
+	if active := f.activeAdapters[adapter.GetAdapter()]; active != nil && active.InternalName == adapter.InternalName {
+		adapter = active
 	}
-	if err != nil {
-		return fmt.Errorf("failed to filter adapter %s: %v", adapter.InternalName, err)
+	if err := activateAdapter(adapter, mode); err != nil {
+		return err
 	}
 	f.activeAdapters[adapter.GetAdapter()] = adapter
 	return nil
 }
 
-// currentName returns the name of the adapter that has the given handle now, or an empty string.
-func (f *QueuedMultiInterfacePacketFilter) currentName(handle A.Handle) string {
-	for _, adapter := range f.networkInterfaces {
-		if adapter.GetAdapter() == handle {
-			return adapter.InternalName
-		}
-	}
-	return ""
-}
-
-// releaseAdapters restores the original state of the matching adapters used by this filter and returns the
-// first error. An adapter that cannot be restored is still tracked, so that the next call tries it again.
-// This is not an error for an adapter that does not exist any more.
-func (f *QueuedMultiInterfacePacketFilter) releaseAdapters(matches func(*N.NetworkAdapter) bool) error {
+// restoreAdapters restores the matching adapters used by this filter and returns the first error. The others
+// are still tracked, so that they are tried again later.
+func (f *QueuedMultiInterfacePacketFilter) restoreAdapters(matches func(*N.NetworkAdapter) bool) error {
 	var firstErr error
 	for handle, adapter := range f.activeAdapters {
 		if !matches(adapter) {
 			continue
 		}
-		name := f.currentName(handle)
-		if name != "" && name != adapter.InternalName {
-			delete(f.activeAdapters, handle) // now belongs to an adapter that this filter has not changed
-			continue
-		}
-		err := adapter.ResetPacketEvent()
-		if modeErr := adapter.SetMode(0); err == nil {
-			err = modeErr
-		}
-		if err == nil {
+		if err := restoreAdapter(f.NdisApi, adapter); err == nil {
 			delete(f.activeAdapters, handle)
-		} else if firstErr == nil && name != "" {
-			firstErr = fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
+		} else if firstErr == nil {
+			firstErr = err
 		}
 	}
 	return firstErr
-}
-
-// releaseAllAdapters ends a run: it restores all adapters, drops the packets still queued for this filter
-// and forgets the adapters that were only added for this run.
-func (f *QueuedMultiInterfacePacketFilter) releaseAllAdapters() error {
-	var handles []A.Handle
-	for handle := range f.activeAdapters {
-		handles = append(handles, handle)
-	}
-	err := f.releaseAdapters(func(*N.NetworkAdapter) bool { return true })
-	for _, handle := range handles {
-		_ = f.FlushAdapterPacketQueue(handle)
-	}
-	f.filterAdapterList = append([]string(nil), f.configuredAdapters...)
-	return err
-}
-
-// adapterNames returns the names of the listed adapters without the NUL padding.
-func adapterNames(adapters *A.TcpAdapterList) []string {
-	var names []string
-	for i := 0; i < int(adapters.AdapterCount) && i < len(adapters.AdapterNameList); i++ {
-		names = append(names, strings.TrimRight(string(adapters.AdapterNameList[i][:]), "\x00"))
-	}
-	return names
 }
 
 func containsName(names []string, name string) bool {
@@ -303,15 +254,15 @@ func (f *QueuedMultiInterfacePacketFilter) FilterNetworkAdapter(name string) err
 				return err
 			}
 		}
+		f.filterAdapterList = addName(f.filterAdapterList, name)
 	}
 	f.configuredAdapters = addName(f.configuredAdapters, name)
-	f.filterAdapterList = addName(f.filterAdapterList, name)
 	return nil
 }
 
 // UnfilterNetworkAdapter removes the specified network adapter from the filter list. An error means that the
-// adapter could not be restored. It is tried again on adapter changes and by UnfilterNetworkAdapter,
-// UpdateAdaptersFilterState, StartFilter and Close.
+// adapter could not be restored. Its packets are still filtered then. It is tried again on adapter changes
+// and by UnfilterNetworkAdapter, UpdateAdaptersFilterState and Close.
 func (f *QueuedMultiInterfacePacketFilter) UnfilterNetworkAdapter(name string) error {
 	name = strings.TrimRight(name, "\x00") // may come as is from TcpAdapterList
 
@@ -319,13 +270,16 @@ func (f *QueuedMultiInterfacePacketFilter) UnfilterNetworkAdapter(name string) e
 	defer f.Unlock()
 	f.configuredAdapters = removeName(f.configuredAdapters, name)
 	f.filterAdapterList = removeName(f.filterAdapterList, name)
-	return f.releaseAdapters(func(adapter *N.NetworkAdapter) bool { return adapter.InternalName == name })
+	return f.restoreAdapters(func(adapter *N.NetworkAdapter) bool { return adapter.InternalName == name })
 }
 
 // GetFilteredAdapters retrieves a list of currently filtered network adapters.
 func (f *QueuedMultiInterfacePacketFilter) GetFilteredAdapters() []string {
 	f.Lock()
 	defer f.Unlock()
+	if f.filterState.load() == FilterStateStopped {
+		return append([]string(nil), f.configuredAdapters...)
+	}
 	return append([]string(nil), f.filterAdapterList...)
 }
 
@@ -365,7 +319,8 @@ func (f *QueuedMultiInterfacePacketFilter) refreshNetworkInterfaces() error {
 
 // StartFilter starts packet filtering on the adapters with the given indexes, in addition to those added by
 // FilterNetworkAdapter. If there are neither, all available adapters are used. The indexes only apply until
-// the filter is closed. If any of the adapters cannot be filtered, the filter is not started.
+// the filter is closed. If any of the adapters cannot be filtered, the filter is not started. In the rare
+// case that one of the others cannot be restored then, the filter keeps running until Close succeeds.
 //
 // The indexes refer to the list given to the constructor, or to the one of the last Reconfigure call. They
 // are not affected by adapters that are added or removed since, and an adapter that is gone is an error.
@@ -407,20 +362,10 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 	if !f.filterState.transition(FilterStateStopped, FilterStateStarting) {
 		return errNotStopped
 	}
-
-	f.filterAdapterList = filterAdapterList
-	if err := f.updateAdapters(); err != nil {
-		if releaseErr := f.releaseAllAdapters(); releaseErr != nil {
-			err = fmt.Errorf("%v; %v", err, releaseErr)
-		}
-		f.filterState.store(FilterStateStopped)
-		return err
-	}
-
 	f.initFilter()
-	f.filterState.store(FilterStateRunning)
 
-	ctx, cancel := context.WithCancel(f.ctx)
+	// Not derived from f.ctx: the workers must run until the watcher has restored the adapters.
+	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 
 	f.wg.Add(4)
@@ -428,35 +373,53 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 	go f.packetProcess(ctx)
 	go f.packetWriteMstcp(ctx)
 	go f.packetWriteAdapter(ctx)
-	startWatcher(f.ctx, ctx, f.Close)
+	startWatcher(f.ctx, ctx.Done(), f.Close)
+
+	f.filterAdapterList = filterAdapterList
+	if err := f.updateAdapters(); err != nil {
+		if stopErr := f.stop(); stopErr != nil {
+			return fmt.Errorf("%v; the filter is still running: %v", err, stopErr)
+		}
+		return err
+	}
+	f.filterState.store(FilterStateRunning)
 
 	return nil
 }
 
 // Close stops packet filtering. It must not be called from the packet callbacks.
 //
-// An error other than that the filter is not running means that an adapter could not be restored, so its
-// traffic may be blocked. The filter is stopped in this case too, and Close can be called again to retry.
+// If an adapter cannot be restored, Close returns an error and the filter keeps running on this adapter,
+// because its traffic would be blocked otherwise. Close can be called again to retry.
 func (f *QueuedMultiInterfacePacketFilter) Close() error {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
 
-	if !f.filterState.transition(FilterStateRunning, FilterStateStopping) {
-		f.Lock()
-		defer f.Unlock()
-		if len(f.activeAdapters) > 0 {
-			return f.releaseAllAdapters()
-		}
+	f.Lock()
+	defer f.Unlock()
+
+	if f.filterState.load() != FilterStateRunning {
 		return errNotRunning
 	}
+	return f.stop()
+}
+
+// stop restores all adapters and then stops the workers. It requires both locks to be held, and releases the
+// second one while it waits for the workers, because the packet callbacks may use it.
+func (f *QueuedMultiInterfacePacketFilter) stop() error {
+	f.filterAdapterList = nil
+	if err := f.updateAdapters(); err != nil {
+		f.filterState.store(FilterStateRunning)
+		return err
+	}
+	f.filterState.store(FilterStateStopping)
 
 	// Cancel first: the packet event is signaled only once to wake the reader up.
 	f.cancel()
-	f.Lock()
-	err := f.releaseAllAdapters()
-	f.Unlock()
 	_ = f.packetEvent.Signal()
+	f.Unlock()
 	f.wg.Wait()
+	f.Lock()
 
 	for _, queue := range []chan *UnsortedPacketBlock{
 		f.packetReadChan, f.packetProcessChan, f.packetWriteMstcpChan, f.packetWriteAdapterChan,
@@ -466,7 +429,7 @@ func (f *QueuedMultiInterfacePacketFilter) Close() error {
 		}
 	}
 	f.filterState.store(FilterStateStopped)
-	return err
+	return nil
 }
 
 // packetRead reads packets from the network interface.

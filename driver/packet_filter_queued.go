@@ -67,26 +67,14 @@ func (f *QueuedPacketFilter) initFilter() error {
 		f.packetReadChan <- packetBlock
 	}
 
-	// Set events for helper driver
-	if err := f.networkInterfaces[f.adapter].SetPacketEvent(); err != nil {
-		f.drainQueues()
-		return err
+	mode := uint32(0)
+	if f.filterOutgoingPacket != nil {
+		mode |= A.MSTCP_FLAG_SENT_TUNNEL
 	}
-
-	err := f.networkInterfaces[f.adapter].SetMode(
-		func() uint32 {
-			mode := uint32(0)
-			if f.filterOutgoingPacket != nil {
-				mode |= A.MSTCP_FLAG_SENT_TUNNEL
-			}
-			if f.filterIncomingPacket != nil {
-				mode |= A.MSTCP_FLAG_RECV_TUNNEL
-			}
-			return mode
-		}(),
-	)
-	if err != nil {
-		_ = f.networkInterfaces[f.adapter].ResetPacketEvent()
+	if f.filterIncomingPacket != nil {
+		mode |= A.MSTCP_FLAG_RECV_TUNNEL
+	}
+	if err := activateAdapter(f.networkInterfaces[f.adapter], mode); err != nil {
 		f.drainQueues()
 		return err
 	}
@@ -148,7 +136,8 @@ func (f *QueuedPacketFilter) StartFilter(adapter int) error {
 	}
 	f.filterState.store(FilterStateRunning)
 
-	ctx, cancel := context.WithCancel(f.ctx)
+	// Not derived from f.ctx: the workers must run until the watcher has restored the adapter.
+	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 
 	f.wg.Add(4)
@@ -156,12 +145,15 @@ func (f *QueuedPacketFilter) StartFilter(adapter int) error {
 	go f.packetProcess(ctx)
 	go f.packetWriteMstcp(ctx)
 	go f.packetWriteAdapter(ctx)
-	startWatcher(f.ctx, ctx, f.Close)
+	startWatcher(f.ctx, ctx.Done(), f.Close)
 
 	return nil
 }
 
 // Close stops packet filtering. It must not be called from the packet callbacks.
+//
+// If the adapter cannot be restored, Close returns an error and the filter keeps running, because the traffic
+// of the adapter would be blocked otherwise. Close can be called again to retry.
 func (f *QueuedPacketFilter) Close() error {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
@@ -170,9 +162,15 @@ func (f *QueuedPacketFilter) Close() error {
 		return errNotRunning
 	}
 
-	// Cancel first: closing the adapter signals its event only once to wake the reader up.
+	adapter := f.networkInterfaces[f.adapter]
+	if err := restoreAdapter(f.NdisApi, adapter); err != nil {
+		f.filterState.store(FilterStateRunning)
+		return err
+	}
+
+	// Cancel first: the event is signaled only once to wake the worker up.
 	f.cancel()
-	f.networkInterfaces[f.adapter].Close()
+	_ = adapter.SignalEvent()
 	f.wg.Wait()
 	f.drainQueues()
 	f.filterState.store(FilterStateStopped)

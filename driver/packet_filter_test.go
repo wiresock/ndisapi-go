@@ -6,7 +6,10 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	A "github.com/wiresock/ndisapi-go"
 )
@@ -331,6 +334,90 @@ func TestMultiFilterReportsFailedStart(t *testing.T) {
 	fail("no adapters")
 }
 
+// A filter must keep reading as long as its adapter is in the tunnel mode, or the traffic is blocked.
+func TestFiltersKeepRunningUntilAdapterIsRestored(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, seen *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		for _, code := range []uint32{A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.IOCTL_NDISRD_GET_TCPIP_INTERFACES} {
+			d.fail(code, A.Handle{})
+			if err := filter.Close(); err == nil || err == errNotRunning {
+				t.Fatalf("%#x: failure was not reported: %v", code, err)
+			}
+			if filter.GetFilterState() != FilterStateRunning || filter.start() == nil {
+				t.Fatalf("%#x: filter is not running", code)
+			}
+			d.expectModes(t, tunnelMode)
+
+			before := atomic.LoadInt32(seen)
+			if _, ok := filter.PacketFilter.(*FastIOPacketFilter); ok {
+				writeSection(d.sections[0], 0, testPackets(testAdapter, 10))
+				d.receive(testAdapter, 0)
+			} else {
+				d.receive(testAdapter, 10)
+			}
+			eventually(t, "the packets are filtered", func() bool { return atomic.LoadInt32(seen) == before+10 })
+		}
+		d.fail(0, A.Handle{})
+		closeInTime(t, filter)
+		d.expectModes(t, 0)
+		if d.event(testAdapter) != 0 || filter.GetFilterState() != FilterStateStopped {
+			t.Error("filter was not closed")
+		}
+	})
+}
+
+func TestFiltersRetryCloseAfterContextIsCanceled(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, cancel context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.Handle{})
+		cancel()
+		time.Sleep(30 * time.Millisecond)
+		if filter.GetFilterState() == FilterStateStopped {
+			t.Error("filter has stopped although the adapter is in the tunnel mode")
+		}
+		d.fail(0, A.Handle{})
+		eventually(t, "the filter is stopped", func() bool { return filter.GetFilterState() == FilterStateStopped })
+		d.expectModes(t, 0)
+	})
+}
+
+// The handle of an adapter that is gone may be given to another one, which must be left alone.
+func TestFiltersLeaveReassignedHandleAlone(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.Handle{})
+		if filter.Close() == nil {
+			t.Fatal("failure was not reported")
+		}
+		event := d.event(testAdapter)
+		d.setAdapters("another0", "adapter1")
+		d.fail(0, A.Handle{})
+		closeInTime(t, filter)
+		d.expectModes(t, tunnelMode) // as set by whoever uses it now
+		if d.event(testAdapter) != event || d.flushCount(testAdapter) != 0 {
+			t.Error("the other adapter was changed")
+		}
+	})
+}
+
+// There is nothing to restore if the adapter is gone, so this must not prevent closing the filter.
+func TestFiltersCloseWithoutAdapter(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.setAdapters("adapter1")
+		d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, testAdapter)
+		closeInTime(t, filter)
+	})
+}
+
 func TestMultiFilterRetriesFailedCleanup(t *testing.T) {
 	for _, code := range []uint32{A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.IOCTL_NDISRD_SET_EVENT} {
 		for name, retry := range map[string]func(*QueuedMultiInterfacePacketFilter) error{
@@ -349,7 +436,12 @@ func TestMultiFilterRetriesFailedCleanup(t *testing.T) {
 			if filter.UnfilterNetworkAdapter("adapter1") == nil || retry(filter) == nil || restored() {
 				t.Errorf("%s, %#x: failure was not reported", name, code)
 			}
-			if filter.GetFilterState() == FilterStateRunning {
+			if d.event(A.Handle{'1'}) == 0 {
+				t.Errorf("%s, %#x: the adapter has lost its packet event", name, code)
+			}
+			if name == "close" {
+				d.expectModes(t, 0)
+			} else {
 				d.expectModes(t, tunnelMode)
 			}
 			d.fail(0, A.Handle{})
@@ -365,39 +457,28 @@ func TestMultiFilterRetriesFailedCleanup(t *testing.T) {
 	}
 }
 
-func TestMultiFilterRestartsAfterFailedClose(t *testing.T) {
+func TestMultiFilterStartFailsWithoutBlockingTraffic(t *testing.T) {
 	d := newFakeDriver(t, "adapter0", "adapter1")
 	filter := newMultiFilter(t, d)
-	if err := filter.StartFilter(0); err != nil {
-		t.Fatal(err)
+	// Adapter 0 can be filtered, adapter 1 cannot, and then adapter 0 cannot be restored.
+	d.onSetMode = func(mode A.AdapterMode) error {
+		if mode.AdapterHandle != testAdapter || mode.Flags == 0 {
+			return windows.ERROR_GEN_FAILURE
+		}
+		return nil
 	}
-	d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, testAdapter)
-	if filter.Close() == nil || filter.GetFilterState() != FilterStateStopped {
-		t.Error("failure was not reported")
+	if filter.StartFilter(0, 1) == nil {
+		t.Fatal("start succeeded")
 	}
-	if filter.StartFilter(1) == nil {
-		t.Error("filter was started although another adapter is still blocked")
+	d.expectModes(t, tunnelMode, 0)
+	if filter.GetFilterState() != FilterStateRunning {
+		t.Error("nobody reads the packets of the adapter in the tunnel mode")
 	}
-	d.fail(0, A.Handle{})
-	if err := filter.StartFilter(1); err != nil {
-		t.Fatal(err)
-	}
-	d.expectModes(t, 0, tunnelMode)
-
-	// An adapter that is gone cannot be restored, which is no error unless it comes back.
-	d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.Handle{'1'})
-	d.setAdapters("adapter0")
-	if err := filter.adapterEvent.Signal(); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, "the adapter list is updated", func() bool { return len(filter.GetInterfaceList()) == 1 })
+	d.Lock()
+	d.onSetMode = nil
+	d.Unlock()
 	closeInTime(t, filter)
-	d.fail(0, A.Handle{})
-	d.setAdapters("adapter0", "adapter1")
-	if err := filter.adapterEvent.Signal(); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, "the adapter is restored", func() bool { return d.mode(A.Handle{'1'}) == 0 })
+	d.expectModes(t, 0, 0)
 }
 
 func TestMultiFilterLeavesOtherAdaptersAlone(t *testing.T) {

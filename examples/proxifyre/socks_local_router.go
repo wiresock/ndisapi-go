@@ -385,7 +385,9 @@ func (s *SocksLocalRouter) Stop() error {
 		s.ifNotifyHandle = 0
 	}
 
-	s.filter.Close()
+	if err := s.filter.Close(); err != nil {
+		log.Println(fmt.Errorf("Failed to close filter: %v", err))
+	}
 
 	for _, server := range s.servers() {
 		server.Stop()

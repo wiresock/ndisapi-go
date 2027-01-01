@@ -88,7 +88,7 @@ func NewFastIOPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpA
 }
 
 // initFilter registers the shared memory and switches the adapter to the tunnel mode. If it fails, the
-// caller must call release.
+// caller must reset the packet event and call release.
 func (f *FastIOPacketFilter) initFilter() error {
 	f.packetBuffer = make([]A.IntermediateBuffer, fastIOPacketBlock)
 	f.writeAdapterRequest = make([]*A.IntermediateBuffer, 0, fastIOPacketBlock)
@@ -124,12 +124,8 @@ func (f *FastIOPacketFilter) initFilter() error {
 	return f.networkInterfaces[f.adapter].SetMode(A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL)
 }
 
-// release undoes initFilter. The worker must not be running.
+// release frees the shared memory and the buffers. The worker must not be running.
 func (f *FastIOPacketFilter) release() {
-	if f.waitOnPoll {
-		_ = f.networkInterfaces[f.adapter].ResetPacketEvent()
-	}
-
 	// The memory can only be released after the handle that registered it is closed.
 	if f.registrationOwner != nil {
 		f.registrationOwner.Close()
@@ -191,24 +187,31 @@ func (f *FastIOPacketFilter) StartFilter(adapterIdx int) error {
 	f.adapter = adapterIdx
 
 	if err := f.initFilter(); err != nil {
+		if f.waitOnPoll {
+			_ = f.networkInterfaces[f.adapter].ResetPacketEvent()
+		}
 		f.release()
 		f.filterState.store(FilterStateStopped)
 		return err
 	}
 	f.filterState.store(FilterStateRunning)
 
-	ctx, cancel := context.WithCancel(f.ctx)
+	// Not derived from f.ctx: the workers must run until the watcher has restored the adapter.
+	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 
 	// Start the working thread
 	f.wg.Add(1)
 	go f.filterWorkingThread(ctx)
-	startWatcher(f.ctx, ctx, f.Close)
+	startWatcher(f.ctx, ctx.Done(), f.Close)
 
 	return nil
 }
 
 // Close stops packet filtering. It must not be called from the packet callbacks.
+//
+// If the adapter cannot be restored, Close returns an error and the filter keeps running, because the traffic
+// of the adapter would be blocked otherwise. Close can be called again to retry.
 func (f *FastIOPacketFilter) Close() error {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
@@ -217,9 +220,15 @@ func (f *FastIOPacketFilter) Close() error {
 		return errNotRunning
 	}
 
-	// Cancel first: closing the adapter signals its event only once to wake the worker up.
+	adapter := f.networkInterfaces[f.adapter]
+	if err := restoreAdapter(f.NdisApi, adapter); err != nil {
+		f.filterState.store(FilterStateRunning)
+		return err
+	}
+
+	// Cancel first: the event is signaled only once to wake the worker up.
 	f.cancel()
-	f.networkInterfaces[f.adapter].Close()
+	_ = adapter.SignalEvent()
 	f.wg.Wait()
 	f.release()
 	f.filterState.store(FilterStateStopped)

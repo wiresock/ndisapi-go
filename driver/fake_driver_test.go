@@ -21,11 +21,13 @@ type fakeDriver struct {
 	adapters    *A.TcpAdapterList
 	modes       map[A.Handle]uint32
 	events      map[A.Handle]windows.Handle
+	flushes     map[A.Handle]int
 	listEvent   windows.Handle
 	queue       []A.IntermediateBuffer
 	sections    []unsafe.Pointer
 	toAdapter   int
 	toMstcp     int
+	onSetMode   func(A.AdapterMode) error
 	failCode    uint32   // this request fails
 	failAdapter A.Handle // if set, only SET_ADAPTER_MODE and SET_EVENT requests for this adapter fail
 	invalidSize int
@@ -33,7 +35,7 @@ type fakeDriver struct {
 
 func newFakeDriver(t *testing.T, adapterNames ...string) *fakeDriver {
 	t.Helper()
-	d := &fakeDriver{modes: map[A.Handle]uint32{}, events: map[A.Handle]windows.Handle{}}
+	d := &fakeDriver{modes: map[A.Handle]uint32{}, events: map[A.Handle]windows.Handle{}, flushes: map[A.Handle]int{}}
 	d.setAdapters(adapterNames...)
 
 	previousIoControl, previousOpen := winio.DeviceIoControl, openRegistrationOwner
@@ -76,10 +78,17 @@ func (d *fakeDriver) deviceIoControl(_ windows.Handle, code uint32, in *byte, si
 		*(*A.TcpAdapterList)(unsafe.Pointer(out)) = *d.adapters
 	case A.IOCTL_NDISRD_SET_ADAPTER_MODE:
 		mode := (*A.AdapterMode)(unsafe.Pointer(in))
+		if d.onSetMode != nil {
+			if err := d.onSetMode(*mode); err != nil {
+				return err
+			}
+		}
 		d.modes[mode.AdapterHandle] = mode.Flags
 	case A.IOCTL_NDISRD_SET_EVENT:
 		event := (*A.AdapterEvent)(unsafe.Pointer(in))
 		d.events[event.AdapterHandle] = event.Event
+	case A.IOCTL_NDISRD_FLUSH_ADAPTER_QUEUE:
+		d.flushes[*(*A.Handle)(unsafe.Pointer(in))]++
 	case A.IOCTL_NDISRD_SET_ADAPTER_EVENT:
 		d.listEvent = *(*windows.Handle)(unsafe.Pointer(in))
 	case A.IOCTL_NDISRD_READ_PACKETS:
@@ -188,6 +197,12 @@ func (d *fakeDriver) fail(code uint32, adapter A.Handle) {
 	d.Lock()
 	defer d.Unlock()
 	d.failCode, d.failAdapter = code, adapter
+}
+
+func (d *fakeDriver) flushCount(adapter A.Handle) int {
+	d.Lock()
+	defer d.Unlock()
+	return d.flushes[adapter]
 }
 
 func (d *fakeDriver) event(adapter A.Handle) windows.Handle {

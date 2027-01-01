@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -63,14 +65,77 @@ func newNetworkInterfaces(api *A.NdisApi, adapters *A.TcpAdapterList, packetEven
 	return networkInterfaces
 }
 
-// startWatcher closes a running filter when the context given to its constructor is done. Otherwise
-// the adapter would stay in tunnel mode with nobody reading its packets, which blocks its traffic.
-// The run context is a child of parent and also ends when the filter is closed normally.
-func startWatcher(parent, run context.Context, closeFilter func() error) {
+// An adapter in the tunnel mode blocks its traffic unless somebody reads its packets. All packet filters
+// therefore keep this order: they set the packet event before the mode, and only stop reading after
+// restoreAdapter has succeeded. If it fails, the filter keeps running, so there is nothing else to clean up
+// and Close can simply be called again.
+
+// activateAdapter switches an adapter to the tunnel mode.
+func activateAdapter(adapter *N.NetworkAdapter, mode uint32) error {
+	err := adapter.SetPacketEvent()
+	if err == nil {
+		if err = adapter.SetMode(mode); err != nil && adapter.CurrentMode.Flags == 0 {
+			_ = adapter.ResetPacketEvent() // harmless if this fails, as no packets are queued without the mode
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("failed to filter adapter %s: %v", adapter.InternalName, err)
+	}
+	return nil
+}
+
+// restoreAdapter switches an adapter back to its original mode and drops the packets still queued for it.
+// It returns nil if the adapter does not exist any more, as there is nothing left to restore then.
+func restoreAdapter(api *A.NdisApi, adapter *N.NetworkAdapter) error {
+	// The driver may have given the handle to another adapter since, which must not be changed.
+	adapters, err := api.GetTcpipBoundAdaptersInfo()
+	if err != nil {
+		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
+	}
+	listed := false
+	for i, name := range adapterNames(adapters) {
+		if adapters.AdapterHandle[i] == adapter.GetAdapter() {
+			if name != adapter.InternalName {
+				return nil
+			}
+			listed = true
+		}
+	}
+
+	// An adapter that is not listed may just have lost its TCP/IP binding, so it is worth a try.
+	if err := adapter.Close(); err != nil && listed {
+		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
+	}
+	return nil
+}
+
+// adapterNames returns the names of the listed adapters without the NUL padding.
+func adapterNames(adapters *A.TcpAdapterList) []string {
+	var names []string
+	for i := 0; i < int(adapters.AdapterCount) && i < len(adapters.AdapterNameList); i++ {
+		names = append(names, strings.TrimRight(string(adapters.AdapterNameList[i][:]), "\x00"))
+	}
+	return names
+}
+
+// startWatcher closes a running filter when the context given to its constructor is done. The stopped
+// channel is closed when the run ends. If an adapter cannot be restored, it tries again for about a minute.
+func startWatcher(parent context.Context, stopped <-chan struct{}, closeFilter func() error) {
 	go func() {
-		<-run.Done()
-		if parent.Err() != nil {
-			_ = closeFilter()
+		select {
+		case <-stopped:
+			return
+		case <-parent.Done():
+		}
+		for delay := 10 * time.Millisecond; delay < time.Minute; delay *= 2 {
+			if err := closeFilter(); err == nil || err == errNotRunning {
+				return
+			}
+			select {
+			case <-stopped:
+				return
+			case <-time.After(delay):
+			}
 		}
 	}()
 }

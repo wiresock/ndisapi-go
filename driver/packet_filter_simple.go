@@ -81,18 +81,7 @@ func (f *SimplePacketFilter) initFilter() error {
 		readRequest.EthernetPackets[i].Buffer = &f.packetBuffer[i]
 	}
 
-	if err := f.networkInterfaces[f.adapter].SetPacketEvent(); err != nil {
-		return err
-	}
-
-	// Set adapter mode
-	err := f.networkInterfaces[f.adapter].SetMode(A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL)
-	if err != nil {
-		_ = f.networkInterfaces[f.adapter].ResetPacketEvent()
-		return err
-	}
-
-	return nil
+	return activateAdapter(f.networkInterfaces[f.adapter], A.MSTCP_FLAG_SENT_TUNNEL|A.MSTCP_FLAG_RECV_TUNNEL)
 }
 
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
@@ -138,18 +127,22 @@ func (f *SimplePacketFilter) StartFilter(adapterIdx int) error {
 	}
 	f.filterState.store(FilterStateRunning)
 
-	ctx, cancel := context.WithCancel(f.ctx)
+	// Not derived from f.ctx: the workers must run until the watcher has restored the adapter.
+	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 
 	// Start the working thread
 	f.wg.Add(1)
 	go f.filterWorkingThread(ctx)
-	startWatcher(f.ctx, ctx, f.Close)
+	startWatcher(f.ctx, ctx.Done(), f.Close)
 
 	return nil
 }
 
 // Close stops packet filtering. It must not be called from the packet callbacks.
+//
+// If the adapter cannot be restored, Close returns an error and the filter keeps running, because the traffic
+// of the adapter would be blocked otherwise. Close can be called again to retry.
 func (f *SimplePacketFilter) Close() error {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
@@ -158,9 +151,15 @@ func (f *SimplePacketFilter) Close() error {
 		return errNotRunning
 	}
 
-	// Cancel first: closing the adapter signals its event only once to wake the worker up.
+	adapter := f.networkInterfaces[f.adapter]
+	if err := restoreAdapter(f.NdisApi, adapter); err != nil {
+		f.filterState.store(FilterStateRunning)
+		return err
+	}
+
+	// Cancel first: the event is signaled only once to wake the worker up.
 	f.cancel()
-	f.networkInterfaces[f.adapter].Close()
+	_ = adapter.SignalEvent()
 	f.wg.Wait()
 	f.filterState.store(FilterStateStopped)
 	return nil

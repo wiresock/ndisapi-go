@@ -133,6 +133,8 @@ func main() {
 
 Call `Close` on a packet filter before closing the `NdisApi` instance, so that the adapter returns to its normal mode. The filter also closes itself when the context given to its constructor is canceled.
 
+An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. Call `Close` again to retry.
+
 ## Documentation
 
 Detailed documentation is available at [pkg.go.dev/github.com/wiresock/ndisapi-go](https://pkg.go.dev/github.com/wiresock/ndisapi-go).
