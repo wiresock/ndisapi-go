@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -19,11 +20,25 @@ import (
 var _ PacketFilter = (*FastIOPacketFilter)(nil)
 var _ SingleInterfacePacketFilter = (*FastIOPacketFilter)(nil)
 
-const fastIOSize = 0x300000
+const (
+	fastIOSize         = 0x300000
+	fastIOSectionCount = 4
+	fastIOHeaderSize   = unsafe.Sizeof(A.FastIOSectionHeader{})
 
-type requestStorageType [unsafe.Sizeof(A.IntermediateBuffer{}) * A.FastIOMaximumPacketBlock]byte
-type fastIOStorageType [fastIOSize]byte
+	// fastIOPacketsNum is the number of packets that fit in one section.
+	fastIOPacketsNum = int((fastIOSize - fastIOHeaderSize) / A.IntermediateBufferSize)
 
+	// fastIOPacketBlock is the number of packets that can be collected from all sections in one pass.
+	fastIOPacketBlock = fastIOSectionCount * fastIOPacketsNum
+)
+
+// FastIOPacketFilter filters the packets of a single network interface using memory sections shared
+// with the driver.
+//
+// The order of the packets is not guaranteed. In rare cases, a packet is filtered and passed on after the one that
+// follows it (seen with driver 3.8.4). The memory has several sections, and nothing tells which of them has the
+// older packets if the driver starts to use another one while the worker is reading. Use one of the other filters
+// if the order matters.
 type FastIOPacketFilter struct {
 	*A.NdisApi
 	ctx context.Context
@@ -39,275 +54,294 @@ type FastIOPacketFilter struct {
 	packetBuffer []A.IntermediateBuffer
 
 	waitOnPoll          bool
-	writeAdapterRequest *requestStorageType
-	writeMstcpRequest   *requestStorageType
-	fastIO              []fastIOStorageType // shared fast i/o memory
+	writeAdapterRequest []*A.IntermediateBuffer
+	writeMstcpRequest   []*A.IntermediateBuffer
 
-	wg     sync.WaitGroup
-	cancel context.CancelFunc
+	// The driver writes to the shared memory until the handle that registered it is closed, and there
+	// is no other way to unregister it. So the memory is allocated outside of the Go heap, and it is
+	// registered through a dedicated handle that is closed before the memory is released.
+	registrationOwner *A.NdisApi
+	fastIO            uintptr
+
+	wg        sync.WaitGroup
+	cancel    context.CancelFunc
+	closeLock sync.Mutex // serializes starting, closing and reconfiguring
 }
 
-func NewFastIOPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpAdapterList, in, out func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction, waitOnPool bool) (*FastIOPacketFilter, error) {
+// NewFastIOPacketFilter constructs a FastIOPacketFilter. If waitOnPoll is false, the worker polls the
+// shared memory continuously, which keeps one CPU core busy but gives the lowest latency.
+func NewFastIOPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpAdapterList, in, out func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction, waitOnPoll bool) (*FastIOPacketFilter, error) {
 	filter := &FastIOPacketFilter{
 		NdisApi: api,
 		ctx:     ctx,
 
 		adapters: adapters,
 
-		waitOnPoll:           waitOnPool,
+		waitOnPoll:           waitOnPoll,
 		filterIncomingPacket: in,
 		filterOutgoingPacket: out,
 		filterState:          FilterStateStopped,
 	}
 
-	err := filter.initializeNetworkInterfaces()
-	if err != nil {
-		return nil, err
-	}
+	filter.networkInterfaces = newNetworkInterfaces(api, adapters, nil)
 
 	return filter, nil
 }
 
+// initFilter registers the shared memory and switches the adapter to the tunnel mode. If it fails, the
+// caller must call release.
 func (f *FastIOPacketFilter) initFilter() error {
-	f.packetBuffer = make([]A.IntermediateBuffer, A.FastIOMaximumPacketBlock)
+	f.packetBuffer = make([]A.IntermediateBuffer, fastIOPacketBlock)
+	f.writeAdapterRequest = make([]*A.IntermediateBuffer, 0, fastIOPacketBlock)
+	f.writeMstcpRequest = make([]*A.IntermediateBuffer, 0, fastIOPacketBlock)
 
-	f.writeAdapterRequest = &requestStorageType{}
-	f.writeMstcpRequest = &requestStorageType{}
-	f.fastIO = make([]fastIOStorageType, 4)
-
-	if f.waitOnPoll {
-		if err := f.networkInterfaces[f.adapter].SetPacketEvent(); err != nil {
-			f.packetBuffer = nil
-			f.writeAdapterRequest = nil
-			f.writeMstcpRequest = nil
-			f.fastIO = nil
-			return err
-		}
+	var err error
+	f.fastIO, err = windows.VirtualAlloc(0, fastIOSectionCount*fastIOSize, windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
+	if err != nil {
+		return fmt.Errorf("failed to allocate fast IO memory: %w", err)
 	}
 
-	fastIOSection := (*A.InitializeFastIOSection)(unsafe.Pointer(&f.fastIO[0]))
+	f.registrationOwner, err = openDriver()
+	if err != nil {
+		return fmt.Errorf("failed to open the driver for fast IO: %w", err)
+	}
 
-	if !f.InitializeFastIo(fastIOSection, fastIOSize) {
-		f.packetBuffer = nil
-		f.writeAdapterRequest = nil
-		f.writeMstcpRequest = nil
-		f.fastIO = nil
+	if !f.registrationOwner.InitializeFastIo((*A.InitializeFastIOSection)(f.section(0)), fastIOSize) {
 		return errors.New("failed to initialize fast IO")
 	}
 
-	for i := 1; i < 4; i++ {
-		fastIOSection = (*A.InitializeFastIOSection)(unsafe.Pointer(&f.fastIO[i]))
-
-		if !f.AddSecondaryFastIo(fastIOSection, fastIOSize) {
-			f.packetBuffer = nil
-			f.writeAdapterRequest = nil
-			f.writeMstcpRequest = nil
-			f.fastIO = nil
+	for i := 1; i < fastIOSectionCount; i++ {
+		if !f.registrationOwner.AddSecondaryFastIo((*A.InitializeFastIOSection)(f.section(i)), fastIOSize) {
 			return errors.New("failed to add secondary fast IO")
 		}
 	}
 
-	if err := f.networkInterfaces[f.adapter].SetMode(A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL); err != nil {
+	const mode = A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL
+	adapter := f.networkInterfaces[f.adapter]
+	if f.waitOnPoll {
+		return activateAdapter(adapter, mode)
+	}
+	if _, err := checkHandle(adapter); err != nil {
 		return err
 	}
-
-	return nil
+	return adapter.SetMode(mode)
 }
 
-func (f *FastIOPacketFilter) initializeNetworkInterfaces() error {
-	for i := 0; i < int(f.adapters.AdapterCount); i++ {
-		name := string(f.adapters.AdapterNameList[i][:])
-		adapterHandle := f.adapters.AdapterHandle[i]
-		currentAddress := f.adapters.CurrentAddress[i]
-		medium := f.adapters.AdapterMediumList[i]
-		mtu := f.adapters.MTU[i]
-
-		friendlyName := f.ConvertWindows2000AdapterName(name)
-
-		networkAdapter, err := N.NewNetworkAdapter(f.NdisApi, adapterHandle, currentAddress, name, friendlyName, medium, mtu, nil)
-		if err != nil {
-			fmt.Println("error creating network adapter", err.Error())
-			continue
-		}
-		f.networkInterfaces = append(f.networkInterfaces, networkAdapter)
+// release frees the shared memory and the buffers. The worker must not be running.
+func (f *FastIOPacketFilter) release() {
+	// The memory can only be released after the handle that registered it is closed.
+	if f.registrationOwner != nil {
+		f.registrationOwner.Close()
+		f.registrationOwner = nil
+	}
+	if f.fastIO != 0 {
+		_ = windows.VirtualFree(f.fastIO, 0, windows.MEM_RELEASE)
+		f.fastIO = 0
 	}
 
-	return nil
+	f.packetBuffer = nil
+	f.writeAdapterRequest = nil
+	f.writeMstcpRequest = nil
 }
 
+// section returns the address of a shared memory section.
+func (f *FastIOPacketFilter) section(i int) unsafe.Pointer {
+	address := f.fastIO + uintptr(i)*fastIOSize
+
+	// The memory is not managed by Go, so this conversion is valid, but vet cannot know that.
+	return *(*unsafe.Pointer)(unsafe.Pointer(&address))
+}
+
+// Reconfigure updates available network interfaces. Should be called when the filter is inactive.
 func (f *FastIOPacketFilter) Reconfigure() error {
-	if f.filterState != FilterStateStopped {
-		return errors.New("filter is not stopped")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if f.filterState.load() != FilterStateStopped {
+		return errNotStopped
 	}
 
-	f.networkInterfaces = nil
-	if err := f.initializeNetworkInterfaces(); err != nil {
+	adapters, err := f.GetTcpipBoundAdaptersInfo()
+	if err != nil {
 		return err
 	}
+
+	f.adapters = adapters
+	f.networkInterfaces = newNetworkInterfaces(f.NdisApi, adapters, nil)
 
 	return nil
 }
 
+// StartFilter starts packet filtering on the adapter with the given index.
 func (f *FastIOPacketFilter) StartFilter(adapterIdx int) error {
-	if f.filterState != FilterStateStopped {
-		return errors.New("filter is not stopped")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if err := f.ctx.Err(); err != nil {
+		return err
+	}
+	if adapterIdx < 0 || adapterIdx >= len(f.networkInterfaces) {
+		return errInvalidAdapter
+	}
+	if !f.filterState.transition(FilterStateStopped, FilterStateStarting) {
+		return errNotStopped
 	}
 
-	f.filterState = FilterStateStarting
 	f.adapter = adapterIdx
 
 	if err := f.initFilter(); err != nil {
+		f.release()
+		f.filterState.store(FilterStateStopped)
 		return err
 	}
+	f.filterState.store(FilterStateRunning)
 
-	ctx, cancel := context.WithCancel(f.ctx)
+	// Not derived from f.ctx: the workers must run until the watcher has restored the adapter.
+	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
-
-	f.filterState = FilterStateStarting
 
 	// Start the working thread
 	f.wg.Add(1)
 	go f.filterWorkingThread(ctx)
+	startWatcher(f.ctx, ctx.Done(), f.Close)
 
 	return nil
 }
 
+// Close stops packet filtering. It must not be called from the packet callbacks.
+//
+// If the adapter cannot be restored, Close returns an error and the filter keeps running, because the traffic
+// of the adapter would be blocked otherwise. Close can be called again to retry.
 func (f *FastIOPacketFilter) Close() error {
-	if f.filterState != FilterStateRunning {
-		return errors.New("filter is not running")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if !f.filterState.transition(FilterStateRunning, FilterStateStopping) {
+		return errNotRunning
 	}
 
-	f.filterState = FilterStateStopping
-	f.networkInterfaces[f.adapter].Close()
+	adapter := f.networkInterfaces[f.adapter]
+	if err := restoreAdapter(adapter); err != nil {
+		f.filterState.store(FilterStateRunning)
+		return err
+	}
+
+	// Cancel first: the event is signaled only once to wake the worker up.
 	f.cancel()
+	_ = adapter.SignalEvent()
 	f.wg.Wait()
-	f.filterState = FilterStateStopped
+	f.release()
+	f.filterState.store(FilterStateStopped)
 	return nil
+}
+
+// readFastIOSection moves the packets of a shared section to the given buffer and returns their number.
+// The section is only marked as empty after all its packets have been copied.
+func readFastIOSection(ctx context.Context, section unsafe.Pointer, packets []A.IntermediateBuffer) int {
+	header := (*A.FastIOSectionHeader)(section)
+	join := header.FastIOWriteUnion.GetJoin()
+
+	if atomic.LoadUint32(join) == 0 {
+		return 0
+	}
+
+	atomic.StoreUint32(&header.ReadInProgressFlag, 1)
+	defer atomic.StoreUint32(&header.ReadInProgressFlag, 0)
+
+	copied := 0
+	for ctx.Err() == nil {
+		var snapshot A.FastIOWriteUnion
+		snapshot.SetJoin(atomic.LoadUint32(join))
+
+		count := int(snapshot.GetNumberOfPackets())
+		if count > fastIOPacketsNum || count > len(packets) || count < copied {
+			return 0
+		}
+		if snapshot.GetWriteInProgressFlag() != 0 {
+			continue
+		}
+
+		for ; copied < count; copied++ {
+			offset := fastIOHeaderSize + uintptr(copied)*A.IntermediateBufferSize
+			(*A.PackedIntermediateBuffer)(unsafe.Pointer(uintptr(section) + offset)).CopyTo(&packets[copied])
+		}
+
+		// The driver may have started writing before it could see the read flag. If so, wait for it to
+		// finish and copy what it has added.
+		if atomic.CompareAndSwapUint32(join, *snapshot.GetJoin(), 0) {
+			return copied
+		}
+	}
+
+	return 0
 }
 
 func (f *FastIOPacketFilter) filterWorkingThread(ctx context.Context) {
 	defer f.wg.Done()
 
-	f.filterState = FilterStateRunning
-	for {
-		select {
-		case <-f.ctx.Done():
-			return
-		default:
-			var sentSuccess uint32
-			var fastIOPacketsSuccess uint32
+	for ctx.Err() == nil {
+		packetsNum := 0
+		for i := 0; i < fastIOSectionCount; i++ {
+			packetsNum += readFastIOSection(ctx, f.section(i), f.packetBuffer[packetsNum:])
+		}
 
-			writeAdapterRequest := (*[A.FastIOMaximumPacketBlock]*A.IntermediateBuffer)(unsafe.Pointer(&f.writeAdapterRequest[0]))[:]
-			writeMstcpRequest := (*[A.FastIOMaximumPacketBlock]*A.IntermediateBuffer)(unsafe.Pointer(&f.writeMstcpRequest[0]))[:]
+		if packetsNum == 0 {
+			if !f.waitOnPoll {
+				runtime.Gosched()
+				continue
+			}
+			if _, err := f.networkInterfaces[f.adapter].WaitEvent(windows.INFINITE); err != nil {
+				return
+			}
+			if err := f.networkInterfaces[f.adapter].ResetEvent(); err != nil {
+				return
+			}
+			continue
+		}
 
-			fastIOSection := []*A.FastIOSection{
-				(*A.FastIOSection)(unsafe.Pointer(&f.fastIO[0])),
-				(*A.FastIOSection)(unsafe.Pointer(&f.fastIO[1])),
-				(*A.FastIOSection)(unsafe.Pointer(&f.fastIO[2])),
-				(*A.FastIOSection)(unsafe.Pointer(&f.fastIO[3])),
+		writeAdapterRequest := f.writeAdapterRequest[:0]
+		writeMstcpRequest := f.writeMstcpRequest[:0]
+
+		for i := 0; i < packetsNum; i++ {
+			packet := &f.packetBuffer[i]
+			packetAction := A.FilterActionPass
+
+			if packet.DeviceFlags == A.PACKET_FLAG_ON_SEND {
+				if f.filterOutgoingPacket != nil {
+					packetAction = f.filterOutgoingPacket(packet.HAdapterQLinkUnion.GetAdapter(), packet)
+				}
+			} else {
+				if f.filterIncomingPacket != nil {
+					packetAction = f.filterIncomingPacket(packet.HAdapterQLinkUnion.GetAdapter(), packet)
+				}
 			}
 
-			for {
-				if f.filterState != FilterStateRunning {
-					return
+			// Place packet back into the flow if was allowed to
+			if packetAction == A.FilterActionPass {
+				if packet.DeviceFlags == A.PACKET_FLAG_ON_SEND {
+					writeAdapterRequest = append(writeAdapterRequest, packet)
+				} else {
+					writeMstcpRequest = append(writeMstcpRequest, packet)
 				}
-
-				for _, i := range fastIOSection {
-					if join := atomic.LoadUint32((*uint32)(unsafe.Pointer(&i.FastIOHeader.FastIOWriteUnion))); join > 0 {
-						atomic.StoreUint32(&i.FastIOHeader.ReadInProgressFlag, 1)
-
-						writeUnion := atomic.LoadUint32((*uint32)(unsafe.Pointer(&i.FastIOHeader.FastIOWriteUnion)))
-
-						currentPacketsSuccess := (*A.FastIOWriteUnion)(unsafe.Pointer(&writeUnion)).GetNumberOfPackets()
-
-						// Copy packets and reset section
-						copyPackets(f.packetBuffer[fastIOPacketsSuccess:], i.FastIOPackets[:currentPacketsSuccess-1])
-
-						// For the last packet(s) wait for the write completion if in progress
-						writeUnion = atomic.LoadUint32((*uint32)(unsafe.Pointer(&i.FastIOHeader.FastIOWriteUnion)))
-
-						for (*A.FastIOWriteUnion)(unsafe.Pointer(&writeUnion)).GetWriteInProgressFlag() != 0 {
-							writeUnion = atomic.LoadUint32((*uint32)(unsafe.Pointer(&i.FastIOHeader.FastIOWriteUnion)))
-						}
-
-						// Copy the last packet(s)
-						copyPackets(f.packetBuffer[fastIOPacketsSuccess+uint32(currentPacketsSuccess)-1:], i.FastIOPackets[currentPacketsSuccess-1:currentPacketsSuccess])
-
-						if currentPacketsSuccess < i.FastIOHeader.FastIOWriteUnion.GetNumberOfPackets() {
-							currentPacketsSuccess = i.FastIOHeader.FastIOWriteUnion.GetNumberOfPackets()
-							copyPackets(f.packetBuffer[fastIOPacketsSuccess+uint32(currentPacketsSuccess)-1:], i.FastIOPackets[currentPacketsSuccess-1:currentPacketsSuccess])
-						}
-
-						atomic.StoreUint32((*uint32)(unsafe.Pointer(&i.FastIOHeader.FastIOWriteUnion)), 0)
-						atomic.StoreUint32(&i.FastIOHeader.ReadInProgressFlag, 0)
-
-						fastIOPacketsSuccess += uint32(currentPacketsSuccess)
-					}
+			} else if packetAction == A.FilterActionRedirect {
+				if packet.DeviceFlags == A.PACKET_FLAG_ON_RECEIVE {
+					writeAdapterRequest = append(writeAdapterRequest, packet)
+				} else {
+					writeMstcpRequest = append(writeMstcpRequest, packet)
 				}
-				fmt.Println(fastIOPacketsSuccess)
-
-				var sendToAdapterNum uint32
-				var sendToMstcpNum uint32
-
-				for i := uint32(0); i < fastIOPacketsSuccess; i++ {
-					packetAction := A.FilterActionPass
-
-					if f.packetBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_SEND {
-						if f.filterOutgoingPacket != nil {
-							packetAction = f.filterOutgoingPacket(f.packetBuffer[i].HAdapterQLinkUnion.GetAdapter(), &f.packetBuffer[i])
-						}
-					} else {
-						if f.filterIncomingPacket != nil {
-							packetAction = f.filterIncomingPacket(f.packetBuffer[i].HAdapterQLinkUnion.GetAdapter(), &f.packetBuffer[i])
-						}
-					}
-
-					// Place packet back into the flow if was allowed to
-					if packetAction == A.FilterActionPass {
-						if f.packetBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_SEND {
-							writeAdapterRequest[sendToAdapterNum] = &f.packetBuffer[i]
-							sendToAdapterNum++
-						} else {
-							writeMstcpRequest[sendToMstcpNum] = &f.packetBuffer[i]
-							sendToMstcpNum++
-						}
-					} else if packetAction == A.FilterActionRedirect {
-						if f.packetBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_RECEIVE {
-							writeAdapterRequest[sendToAdapterNum] = &f.packetBuffer[i]
-							sendToAdapterNum++
-						} else {
-							writeMstcpRequest[sendToMstcpNum] = &f.packetBuffer[i]
-							sendToMstcpNum++
-						}
-					}
-				}
-
-				if sendToAdapterNum > 0 {
-					f.SendPacketsToAdaptersUnsorted(writeAdapterRequest, sendToAdapterNum, &sentSuccess)
-				}
-
-				if sendToMstcpNum > 0 {
-					f.SendPacketsToMstcpUnsorted(writeMstcpRequest, sendToMstcpNum, &sentSuccess)
-				}
-
-				if fastIOPacketsSuccess == 0 {
-					f.networkInterfaces[f.adapter].WaitEvent(windows.INFINITE)
-					f.networkInterfaces[f.adapter].ResetEvent()
-				}
-
-				fastIOPacketsSuccess = 0
 			}
+		}
+
+		var sentSuccess uint32
+		if len(writeAdapterRequest) > 0 {
+			f.SendPacketsToAdaptersUnsorted(writeAdapterRequest, uint32(len(writeAdapterRequest)), &sentSuccess)
+		}
+		if len(writeMstcpRequest) > 0 {
+			f.SendPacketsToMstcpUnsorted(writeMstcpRequest, uint32(len(writeMstcpRequest)), &sentSuccess)
 		}
 	}
 }
 
 func (f *FastIOPacketFilter) GetFilterState() FilterState {
-	return f.filterState
-}
-
-// copyPackets copies packets from a shared memory section, where they are packed.
-func copyPackets(buffer []A.IntermediateBuffer, packets []A.PackedIntermediateBuffer) {
-	for i := 0; i < len(buffer) && i < len(packets); i++ {
-		packets[i].CopyTo(&buffer[i])
-	}
+	return f.filterState.load()
 }

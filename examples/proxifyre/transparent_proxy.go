@@ -100,6 +100,9 @@ func (tp *TransparentProxy) Start(ctx context.Context) error {
 	}()
 
 	<-ctx.Done()
+	// Stop may have been called before the listeners were opened, and would not have closed them then.
+	tp.tcpListener.Close()
+	tp.udpListener.Close()
 	tp.wg.Wait()
 
 	return nil

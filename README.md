@@ -117,6 +117,18 @@ func main() {
 }
 ```
 
+### Closing a packet filter
+
+Call `Close` on a packet filter before closing the `NdisApi` instance, so that the adapter returns to its normal mode. If the instance was closed first, the traffic of the adapter is blocked until the filter is closed as well. The filter also closes itself when the context given to its constructor is canceled.
+
+An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. Call `Close` again to retry. If the adapter was removed, there is nothing to reset, and `Close` only stops the filter.
+
+Use only one packet filter for an adapter at a time, also across applications. The driver has a single mode and packet event for each adapter, so a second filter would replace those of the first one.
+
+Do not run `QueuedMultiInterfacePacketFilter` together with any other packet filter, even if they use different adapters and even if the other one belongs to another application. It reads with `ReadPacketsUnsorted`, which fetches the packets of all filtered adapters. Its callbacks would also get packets of the other filter's adapters, and the other filter would not see these packets. To filter several adapters, use a single multi-interface filter for all of them.
+
+[ProxiFyre](https://github.com/wiresock/proxifyre) reads in the same way. It also sets every adapter that it does not filter back to the normal mode when it starts or stops and when the adapters change. So do not run any packet filter of this package while ProxiFyre is running.
+
 ## Documentation
 
 Detailed documentation is available at [pkg.go.dev/github.com/wiresock/ndisapi-go/v2](https://pkg.go.dev/github.com/wiresock/ndisapi-go/v2).

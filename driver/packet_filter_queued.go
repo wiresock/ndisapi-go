@@ -4,8 +4,6 @@ package driver
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"sync"
 
 	A "github.com/wiresock/ndisapi-go/v2"
@@ -29,8 +27,9 @@ type QueuedPacketFilter struct {
 	networkInterfaces    []*N.NetworkAdapter
 	adapter              int
 
-	wg     sync.WaitGroup
-	cancel context.CancelFunc
+	wg        sync.WaitGroup
+	cancel    context.CancelFunc
+	closeLock sync.Mutex // serializes starting, closing and reconfiguring
 
 	packetReadChan         chan *PacketBlock
 	packetProcessChan      chan *PacketBlock
@@ -56,10 +55,7 @@ func NewQueuedPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpA
 		packetWriteAdapterChan: make(chan *PacketBlock, A.MaximumPacketBlock),
 	}
 
-	err := filter.initializeNetworkInterfaces()
-	if err != nil {
-		return nil, err
-	}
+	filter.networkInterfaces = newNetworkInterfaces(api, adapters, nil)
 
 	return filter, nil
 }
@@ -71,119 +67,113 @@ func (f *QueuedPacketFilter) initFilter() error {
 		f.packetReadChan <- packetBlock
 	}
 
-	// Set events for helper driver
-	if err := f.networkInterfaces[f.adapter].SetPacketEvent(); err != nil {
-		for len(f.packetReadChan) > 0 {
-			<-f.packetReadChan
-		}
+	mode := uint32(0)
+	if f.filterOutgoingPacket != nil {
+		mode |= A.MSTCP_FLAG_SENT_TUNNEL
+	}
+	if f.filterIncomingPacket != nil {
+		mode |= A.MSTCP_FLAG_RECV_TUNNEL
+	}
+	if err := activateAdapter(f.networkInterfaces[f.adapter], mode); err != nil {
+		f.drainQueues()
 		return err
 	}
-
-	f.networkInterfaces[f.adapter].SetMode(
-		func() uint32 {
-			mode := uint32(0)
-			if f.filterOutgoingPacket != nil {
-				mode |= A.MSTCP_FLAG_SENT_TUNNEL
-			}
-			if f.filterIncomingPacket != nil {
-				mode |= A.MSTCP_FLAG_RECV_TUNNEL
-			}
-			return mode
-		}(),
-	)
 
 	return nil
 }
 
+// drainQueues drops all packet blocks. It must not be called while the workers are running.
+func (f *QueuedPacketFilter) drainQueues() {
+	for _, queue := range []chan *PacketBlock{
+		f.packetReadChan, f.packetProcessChan, f.packetWriteMstcpChan, f.packetWriteAdapterChan,
+	} {
+		for len(queue) > 0 {
+			<-queue
+		}
+	}
+}
+
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
 func (f *QueuedPacketFilter) Reconfigure() error {
-	if f.filterState != FilterStateStopped {
-		return errors.New("filter is not stopped")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if f.filterState.load() != FilterStateStopped {
+		return errNotStopped
 	}
 
-	f.networkInterfaces = make([]*N.NetworkAdapter, 0)
-	if err := f.initializeNetworkInterfaces(); err != nil {
+	adapters, err := f.GetTcpipBoundAdaptersInfo()
+	if err != nil {
 		return err
 	}
+
+	f.adapters = adapters
+	f.networkInterfaces = newNetworkInterfaces(f.NdisApi, adapters, nil)
 
 	return nil
 }
 
 // StartFilter starts packet filtering.
 func (f *QueuedPacketFilter) StartFilter(adapter int) error {
-	if f.filterState != FilterStateStopped {
-		return errors.New("filter is not stopped")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if err := f.ctx.Err(); err != nil {
+		return err
+	}
+	if adapter < 0 || adapter >= len(f.networkInterfaces) {
+		return errInvalidAdapter
+	}
+	if !f.filterState.transition(FilterStateStopped, FilterStateStarting) {
+		return errNotStopped
 	}
 
-	f.filterState = FilterStateStarting
 	f.adapter = adapter
 
 	if err := f.initFilter(); err != nil {
-		f.filterState = FilterStateStopped
+		f.filterState.store(FilterStateStopped)
 		return err
 	}
-	f.filterState = FilterStateRunning
+	f.filterState.store(FilterStateRunning)
 
-	ctx, cancel := context.WithCancel(f.ctx)
+	// Not derived from f.ctx: the workers must run until the watcher has restored the adapter.
+	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
-	f.wg.Add(4)
 
+	f.wg.Add(4)
 	go f.packetRead(ctx)
 	go f.packetProcess(ctx)
 	go f.packetWriteMstcp(ctx)
 	go f.packetWriteAdapter(ctx)
+	startWatcher(f.ctx, ctx.Done(), f.Close)
 
 	return nil
 }
 
-// Close stops packet filtering.
+// Close stops packet filtering. It must not be called from the packet callbacks.
+//
+// If the adapter cannot be restored, Close returns an error and the filter keeps running, because the traffic
+// of the adapter would be blocked otherwise. Close can be called again to retry.
 func (f *QueuedPacketFilter) Close() error {
-	if f.filterState != FilterStateRunning {
-		return errors.New("filter is not running")
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+
+	if !f.filterState.transition(FilterStateRunning, FilterStateStopping) {
+		return errNotRunning
 	}
 
-	f.filterState = FilterStateStopping
-	f.networkInterfaces[f.adapter].Close()
+	adapter := f.networkInterfaces[f.adapter]
+	if err := restoreAdapter(adapter); err != nil {
+		f.filterState.store(FilterStateRunning)
+		return err
+	}
+
+	// Cancel first: the event is signaled only once to wake the worker up.
 	f.cancel()
-	// clear queues
-	{
-		for len(f.packetReadChan) > 0 {
-			<-f.packetReadChan
-		}
-		for len(f.packetProcessChan) > 0 {
-			<-f.packetProcessChan
-		}
-		for len(f.packetWriteMstcpChan) > 0 {
-			<-f.packetWriteMstcpChan
-		}
-		for len(f.packetWriteAdapterChan) > 0 {
-			<-f.packetWriteAdapterChan
-		}
-	}
+	_ = adapter.SignalEvent()
 	f.wg.Wait()
-	f.filterState = FilterStateStopped
-	return nil
-}
-
-// initializeNetworkInterfaces initializes available network interface list.
-func (f *QueuedPacketFilter) initializeNetworkInterfaces() error {
-	for i := 0; i < int(f.adapters.AdapterCount); i++ {
-		name := string(f.adapters.AdapterNameList[i][:])
-		adapterHandle := f.adapters.AdapterHandle[i]
-		currentAddress := f.adapters.CurrentAddress[i]
-		medium := f.adapters.AdapterMediumList[i]
-		mtu := f.adapters.MTU[i]
-
-		friendlyName := f.ConvertWindows2000AdapterName(name)
-
-		networkAdapter, err := N.NewNetworkAdapter(f.NdisApi, adapterHandle, currentAddress, name, friendlyName, medium, mtu, nil)
-		if err != nil {
-			fmt.Println("error creating network adapter", err.Error())
-			continue
-		}
-		f.networkInterfaces = append(f.networkInterfaces, networkAdapter)
-	}
-
+	f.drainQueues()
+	f.filterState.store(FilterStateStopped)
 	return nil
 }
 
@@ -215,37 +205,34 @@ func (f *QueuedPacketFilter) InsertPacketToAdapter(packetData *A.IntermediateBuf
 func (q *QueuedPacketFilter) packetRead(ctx context.Context) {
 	defer q.wg.Done()
 	for {
+		var packetBlock *PacketBlock
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			if q.filterState != FilterStateRunning {
+		case packetBlock = <-q.packetReadChan:
+		}
+
+		readRequest := packetBlock.GetReadRequest()
+
+		// Read before waiting: the previous batch may have left packets in the driver queue.
+		for q.ReadPackets(readRequest) || readRequest.PacketsSuccess == 0 {
+			if _, err := q.networkInterfaces[q.adapter].WaitEvent(windows.INFINITE); err != nil {
 				return
 			}
 
-			packetBlock := <-q.packetReadChan
-
-			readRequest := packetBlock.GetReadRequest()
-
-			for q.filterState == FilterStateRunning {
-				_, err := q.networkInterfaces[q.adapter].WaitEvent(windows.INFINITE)
-				if err != nil {
-					ctx.Done()
-					return
-				}
-
-				err = q.networkInterfaces[q.adapter].ResetEvent()
-				if err != nil {
-					ctx.Done()
-					return
-				}
-
-				if !q.ReadPackets(readRequest) {
-					break
-				}
+			if err := q.networkInterfaces[q.adapter].ResetEvent(); err != nil {
+				return
 			}
 
-			q.packetProcessChan <- packetBlock
+			if ctx.Err() != nil {
+				return
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case q.packetProcessChan <- packetBlock:
 		}
 	}
 }
@@ -254,55 +241,55 @@ func (q *QueuedPacketFilter) packetRead(ctx context.Context) {
 func (q *QueuedPacketFilter) packetProcess(ctx context.Context) {
 	defer q.wg.Done()
 	for {
+		var packetBlock *PacketBlock
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			if q.filterState != FilterStateRunning {
-				return
+		case packetBlock = <-q.packetProcessChan:
+		}
+
+		readRequest := packetBlock.GetReadRequest()
+		writeAdapterRequest := packetBlock.GetWriteAdapterRequest()
+		writeMstcpRequest := packetBlock.GetWriteMstcpRequest()
+
+		for i := 0; i < int(readRequest.PacketsSuccess); i++ {
+			packetAction := A.FilterActionPass
+
+			if packetBlock.packetBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_SEND {
+				if q.filterOutgoingPacket != nil {
+					packetAction = q.filterOutgoingPacket(readRequest.AdapterHandle, &packetBlock.packetBuffer[i])
+				}
+			} else {
+				if q.filterIncomingPacket != nil {
+					packetAction = q.filterIncomingPacket(readRequest.AdapterHandle, &packetBlock.packetBuffer[i])
+				}
 			}
 
-			packetBlock := <-q.packetProcessChan
-
-			readRequest := packetBlock.GetReadRequest()
-			writeAdapterRequest := packetBlock.GetWriteAdapterRequest()
-			writeMstcpRequest := packetBlock.GetWriteMstcpRequest()
-
-			for i := 0; i < int(readRequest.PacketsSuccess); i++ {
-				packetAction := A.FilterActionPass
-
+			if packetAction == A.FilterActionPass {
 				if packetBlock.packetBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_SEND {
-					if q.filterOutgoingPacket != nil {
-						packetAction = q.filterOutgoingPacket(readRequest.AdapterHandle, &packetBlock.packetBuffer[i])
-					}
+					writeAdapterRequest.EthernetPackets[writeAdapterRequest.PacketsNumber].Buffer = &packetBlock.packetBuffer[i]
+					writeAdapterRequest.PacketsNumber++
 				} else {
-					if q.filterIncomingPacket != nil {
-						packetAction = q.filterIncomingPacket(readRequest.AdapterHandle, &packetBlock.packetBuffer[i])
-					}
+					writeMstcpRequest.EthernetPackets[writeMstcpRequest.PacketsNumber].Buffer = &packetBlock.packetBuffer[i]
+					writeMstcpRequest.PacketsNumber++
 				}
-
-				if packetAction == A.FilterActionPass {
-					if packetBlock.packetBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_SEND {
-						writeAdapterRequest.EthernetPackets[writeAdapterRequest.PacketsNumber].Buffer = &packetBlock.packetBuffer[i]
-						writeAdapterRequest.PacketsNumber++
-					} else {
-						writeMstcpRequest.EthernetPackets[writeMstcpRequest.PacketsNumber].Buffer = &packetBlock.packetBuffer[i]
-						writeMstcpRequest.PacketsNumber++
-					}
-				} else if packetAction == A.FilterActionRedirect {
-					if packetBlock.packetBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_RECEIVE {
-						writeAdapterRequest.EthernetPackets[writeAdapterRequest.PacketsNumber].Buffer = &packetBlock.packetBuffer[i]
-						writeAdapterRequest.PacketsNumber++
-					} else {
-						writeMstcpRequest.EthernetPackets[writeMstcpRequest.PacketsNumber].Buffer = &packetBlock.packetBuffer[i]
-						writeMstcpRequest.PacketsNumber++
-					}
+			} else if packetAction == A.FilterActionRedirect {
+				if packetBlock.packetBuffer[i].DeviceFlags == A.PACKET_FLAG_ON_RECEIVE {
+					writeAdapterRequest.EthernetPackets[writeAdapterRequest.PacketsNumber].Buffer = &packetBlock.packetBuffer[i]
+					writeAdapterRequest.PacketsNumber++
+				} else {
+					writeMstcpRequest.EthernetPackets[writeMstcpRequest.PacketsNumber].Buffer = &packetBlock.packetBuffer[i]
+					writeMstcpRequest.PacketsNumber++
 				}
 			}
+		}
 
-			readRequest.PacketsSuccess = 0
+		readRequest.PacketsSuccess = 0
 
-			q.packetWriteMstcpChan <- packetBlock
+		select {
+		case <-ctx.Done():
+			return
+		case q.packetWriteMstcpChan <- packetBlock:
 		}
 	}
 }
@@ -311,23 +298,23 @@ func (q *QueuedPacketFilter) packetProcess(ctx context.Context) {
 func (q *QueuedPacketFilter) packetWriteMstcp(ctx context.Context) {
 	defer q.wg.Done()
 	for {
+		var packetBlock *PacketBlock
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			if q.filterState != FilterStateRunning {
-				return
-			}
+		case packetBlock = <-q.packetWriteMstcpChan:
+		}
 
-			packetBlock := <-q.packetWriteMstcpChan
+		writeMstcpRequest := packetBlock.GetWriteMstcpRequest()
+		if writeMstcpRequest.PacketsNumber > 0 {
+			q.SendPacketsToMstcp(writeMstcpRequest)
+			writeMstcpRequest.PacketsNumber = 0
+		}
 
-			writeMstcpRequest := packetBlock.GetWriteMstcpRequest()
-			if writeMstcpRequest.PacketsNumber > 0 {
-				q.SendPacketsToMstcp(writeMstcpRequest)
-				writeMstcpRequest.PacketsNumber = 0
-			}
-
-			q.packetWriteAdapterChan <- packetBlock
+		select {
+		case <-ctx.Done():
+			return
+		case q.packetWriteAdapterChan <- packetBlock:
 		}
 	}
 }
@@ -336,28 +323,28 @@ func (q *QueuedPacketFilter) packetWriteMstcp(ctx context.Context) {
 func (q *QueuedPacketFilter) packetWriteAdapter(ctx context.Context) {
 	defer q.wg.Done()
 	for {
+		var packetBlock *PacketBlock
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			if q.filterState != FilterStateRunning {
-				return
-			}
+		case packetBlock = <-q.packetWriteAdapterChan:
+		}
 
-			packetBlock := <-q.packetWriteAdapterChan
+		writeAdapterRequest := packetBlock.GetWriteAdapterRequest()
+		if writeAdapterRequest.PacketsNumber > 0 {
+			q.SendPacketsToAdapter(writeAdapterRequest)
+			writeAdapterRequest.PacketsNumber = 0
+		}
 
-			writeAdapterRequest := packetBlock.GetWriteAdapterRequest()
-			if writeAdapterRequest.PacketsNumber > 0 {
-				q.SendPacketsToAdapter(writeAdapterRequest)
-				writeAdapterRequest.PacketsNumber = 0
-			}
-
-			q.packetReadChan <- packetBlock
+		select {
+		case <-ctx.Done():
+			return
+		case q.packetReadChan <- packetBlock:
 		}
 	}
 }
 
 // GetFilterState returns the current filter state.
 func (f *QueuedPacketFilter) GetFilterState() FilterState {
-	return f.filterState
+	return f.filterState.load()
 }
