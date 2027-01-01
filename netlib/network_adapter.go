@@ -4,6 +4,7 @@ package netlib
 
 import (
 	"fmt"
+	"strings"
 
 	"golang.org/x/sys/windows"
 
@@ -35,6 +36,9 @@ type NetworkAdapter struct {
 
 // NewNetworkAdapter constructs a NetworkAdapter instance using the provided parameters.
 func NewNetworkAdapter(api *A.NdisApi, adapterHandle A.Handle, macAddr MacAddress, internalName, friendlyName string, medium uint32, mtu uint16, packetEventHandle *windows.Handle) (*NetworkAdapter, error) {
+	// The name may come as is from the NUL-padded TcpAdapterList.
+	internalName = strings.TrimRight(internalName, "\x00")
+
 	adapter := &NetworkAdapter{
 		API:          api,
 		HardwareAddr: macAddr,
@@ -95,32 +99,39 @@ func (na *NetworkAdapter) SetPacketEvent() error {
 	return na.API.SetPacketEvent(na.CurrentMode.AdapterHandle, *na.packetEvent.Get())
 }
 
-// ResetPacketEvent submits the packet event into the driver.
+// ResetPacketEvent removes the packet event from the driver.
 func (na *NetworkAdapter) ResetPacketEvent() error {
 	return na.API.SetPacketEvent(na.CurrentMode.AdapterHandle, 0)
 }
 
-// Close stops filtering the network interface and tries to restore its original state.
-func (na *NetworkAdapter) Close() {
-	na.SignalEvent()
+// Close stops filtering the network interface and restores its original state. If the driver refuses to reset
+// the mode, the packet event stays set, so that the packets of the interface can still be read.
+func (na *NetworkAdapter) Close() error {
+	_ = na.SignalEvent()
 
-	// Reset adapter mode and flush the packet queue
-	na.CurrentMode.Flags = 0
-
-	na.API.SetAdapterMode(&na.CurrentMode)
-	na.API.FlushAdapterPacketQueue(na.CurrentMode.AdapterHandle)
+	if err := na.SetMode(0); err != nil {
+		return fmt.Errorf("failed to reset the adapter mode: %v", err)
+	}
+	_ = na.API.FlushAdapterPacketQueue(na.CurrentMode.AdapterHandle)
+	if err := na.ResetPacketEvent(); err != nil {
+		return fmt.Errorf("failed to reset the packet event: %v", err)
+	}
+	return nil
 }
 
 // SetMode sets the filtering mode for the network interface.
 func (na *NetworkAdapter) SetMode(flags uint32) error {
+	mode := A.AdapterMode{AdapterHandle: na.CurrentMode.AdapterHandle, Flags: flags}
+	if err := na.API.SetAdapterMode(&mode); err != nil {
+		return err
+	}
 	na.CurrentMode.Flags = flags
-
-	return na.API.SetAdapterMode(&na.CurrentMode)
+	return nil
 }
 
 // GetMode returns the current adapter mode.
 func (na *NetworkAdapter) GetMode() A.AdapterMode {
-	adapterMode := &A.AdapterMode{}
+	adapterMode := &A.AdapterMode{AdapterHandle: na.CurrentMode.AdapterHandle}
 	err := na.API.GetAdapterMode(adapterMode)
 	if err != nil {
 		fmt.Println(err)

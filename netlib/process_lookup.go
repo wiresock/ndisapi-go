@@ -132,7 +132,6 @@ func (s *searcher) search(b []byte, ip netip.Addr, port uint16, establishedOnly 
 		row := b[4+itemSize*i : 4+itemSize*(i+1)]
 
 		if establishedOnly && s.tcpState >= 0 {
-			fmt.Println(s.tcpState, ip.String())
 			tcpState := readNativeUint32(row[s.tcpState : s.tcpState+4])
 			// MIB_TCP_STATE_ESTAB, only check established connections for TCP
 			if tcpState != 5 {
