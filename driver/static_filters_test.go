@@ -1117,3 +1117,20 @@ func TestRemoveFilterByIdIgnoredIDField(t *testing.T) {
 	table.expect(t, 1)
 	f.expect(t, 1)
 }
+
+func TestAddFilterIgnoresUnusedIDField(t *testing.T) {
+	unused := foreignWithID(1, 77)
+	unused.ValidFields &^= A.FILTER_ID_VALID
+	table := &filterTable{entries: []A.StaticFilter{unused}}
+	filters := table.install(t)
+	if _, err := filters.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	added := numbered(2)
+	added.UniqueFilterID = 77
+	addAll(t, filters, added)
+	table.expect(t, 1, 2)
+	if filters.AddFilterBack(&added) {
+		t.Error("filter with an ID in use was added")
+	}
+}

@@ -566,8 +566,10 @@ func (f *StaticFilters) prepare(filter *Filter) (Filter, []A.StaticFilter, error
 		if id := f.Filters[i].UniqueFilterID; id != 0 && id == filter.UniqueFilterID {
 			return Filter{}, nil, errDuplicateID
 		}
-		for j := range f.Filters[i].entries {
-			used[f.Filters[i].entries[j].UniqueFilterID] = true
+		for _, entry := range f.Filters[i].entries {
+			if entry.ValidFields&A.FILTER_ID_VALID != 0 {
+				used[entry.UniqueFilterID] = true
+			}
 		}
 	}
 	if filter.UniqueFilterID != 0 && used[filter.UniqueFilterID] {
