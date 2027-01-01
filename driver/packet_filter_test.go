@@ -12,7 +12,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 const tunnelMode = A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL

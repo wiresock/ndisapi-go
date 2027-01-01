@@ -19,8 +19,8 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 
-	A "github.com/wiresock/ndisapi-go"
-	D "github.com/wiresock/ndisapi-go/driver"
+	A "github.com/wiresock/ndisapi-go/v2"
+	D "github.com/wiresock/ndisapi-go/v2/driver"
 )
 
 func main() {

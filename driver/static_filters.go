@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"net"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 // StaticFilters manages the static filter table of the driver.

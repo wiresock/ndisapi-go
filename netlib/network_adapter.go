@@ -8,7 +8,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 type NdisWanType int

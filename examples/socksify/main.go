@@ -23,9 +23,9 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 
-	A "github.com/wiresock/ndisapi-go"
-	D "github.com/wiresock/ndisapi-go/driver"
-	N "github.com/wiresock/ndisapi-go/netlib"
+	A "github.com/wiresock/ndisapi-go/v2"
+	D "github.com/wiresock/ndisapi-go/v2/driver"
+	N "github.com/wiresock/ndisapi-go/v2/netlib"
 )
 
 var (

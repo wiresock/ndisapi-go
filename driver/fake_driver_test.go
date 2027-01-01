@@ -11,8 +11,8 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	A "github.com/wiresock/ndisapi-go"
-	"github.com/wiresock/ndisapi-go/internal/winio"
+	A "github.com/wiresock/ndisapi-go/v2"
+	"github.com/wiresock/ndisapi-go/v2/internal/winio"
 )
 
 // fakeDriver emulates the parts of the driver the packet filters rely on.

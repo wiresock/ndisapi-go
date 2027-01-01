@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"github.com/wiresock/ndisapi-go/internal/winio"
+	"github.com/wiresock/ndisapi-go/v2/internal/winio"
 )
 
 type testDeviceIoControl func(windows.Handle, uint32, *byte, uint32, *byte, uint32, *uint32, *windows.Overlapped) error

@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"net"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 // Filter describes a static filter. Zero-valued conditions match any packet, so a filter that only sets the

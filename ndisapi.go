@@ -8,7 +8,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"github.com/wiresock/ndisapi-go/internal/winio"
+	"github.com/wiresock/ndisapi-go/v2/internal/winio"
 )
 
 const (

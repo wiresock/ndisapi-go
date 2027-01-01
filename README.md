@@ -38,8 +38,22 @@ A Go library providing a comprehensive user-mode interface to the Windows Packet
    Use `go get` to install the package:
 
    ```sh
-   go get github.com/wiresock/ndisapi-go
+   go get github.com/wiresock/ndisapi-go/v2
    ```
+
+### Upgrading from v1
+
+Add `/v2` to the import paths, for example `github.com/wiresock/ndisapi-go/v2/driver`. Code that uses v1 is not affected until then. These changes may need an edit:
+
+- Static filters need driver version 3.7.1 or later, and `driver.NewStaticFilters` returns an error for older ones.
+- `GetIntermediateBufferPoolSize` returns `(uint32, error)`.
+- `NetworkAdapter.Close` and the `FilterNetworkAdapter`, `UnfilterNetworkAdapter` and `UpdateAdaptersFilterState` methods of the multi-interface filter return an error.
+- A packet filter keeps running if its `Close` returns an error.
+- `UniqueFilterID` and `ProcessID` are new in `driver.Filter`. `UniqueFilterID` must be unique among all filters in the driver.
+- A `driver.Filter` that only sets the protocol applies to both IPv4 and IPv6.
+- `NdisApiInterface` has the new method `DeleteStaticFilterById`, `RASLinkInfo` addresses are arrays, and the packets of `FastIOSection` have a new type.
+- `NetworkAdapter.InternalName` has no NUL padding.
+- The `UnsortedReadSendRequest` type is no longer exported. Use the methods that send and read unsorted packets.
 
 ## Usage
 ```go
@@ -54,8 +68,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/wiresock/ndisapi-go"
-	"github.com/wiresock/ndisapi-go/driver"
+	"github.com/wiresock/ndisapi-go/v2"
+	"github.com/wiresock/ndisapi-go/v2/driver"
 )
 
 func main() {
@@ -138,7 +152,7 @@ An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So
 
 ## Documentation
 
-Detailed documentation is available at [pkg.go.dev/github.com/wiresock/ndisapi-go](https://pkg.go.dev/github.com/wiresock/ndisapi-go).
+Detailed documentation is available at [pkg.go.dev/github.com/wiresock/ndisapi-go/v2](https://pkg.go.dev/github.com/wiresock/ndisapi-go/v2).
 
 ## Examples
 

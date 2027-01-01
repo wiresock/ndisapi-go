@@ -10,7 +10,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 var (
