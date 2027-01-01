@@ -20,6 +20,11 @@ var _ MultiInterfacePacketFilter = (*QueuedMultiInterfacePacketFilter)(nil)
 // PacketFilterFunc defines the function signature for packet filtering.
 type PacketFilterFunc func(handle A.Handle, buffer *A.IntermediateBuffer) (A.FilterAction, *A.Handle)
 
+// QueuedMultiInterfacePacketFilter filters the packets of several network interfaces.
+//
+// It must not run together with any other packet filter, including those of other applications, even if they use
+// different adapters. It reads with ReadPacketsUnsorted, which fetches the packets of all filtered adapters. So its
+// callbacks would also get packets of the other filter's adapters, which the other filter would not see.
 type QueuedMultiInterfacePacketFilter struct {
 	*A.NdisApi
 	sync.Mutex

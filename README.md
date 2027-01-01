@@ -156,6 +156,8 @@ An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So
 
 Use only one packet filter for an adapter at a time, also across applications. The driver has a single mode and packet event for each adapter, so a second filter would replace those of the first one.
 
+Do not run `QueuedMultiInterfacePacketFilter` together with any other packet filter, even if they use different adapters and even if the other one belongs to another application. It reads with `ReadPacketsUnsorted`, which fetches the packets of all filtered adapters. Its callbacks would also get packets of the other filter's adapters, and the other filter would not see these packets. To filter several adapters, use a single multi-interface filter for all of them.
+
 ## Documentation
 
 Detailed documentation is available at [pkg.go.dev/github.com/wiresock/ndisapi-go/v2](https://pkg.go.dev/github.com/wiresock/ndisapi-go/v2).

@@ -150,6 +150,9 @@ func (a *NdisApi) AddSecondaryFastIo(fastIo *InitializeFastIOSection, size uint3
 }
 
 // ReadPacketsUnsorted reads a bunch of packets from the driver packet queues without sorting by network adapter.
+// It fetches the packets of all filtered adapters, including those that are filtered by somebody else. The adapter
+// of each packet is stored in its HAdapterQLinkUnion.
+//
 // It returns true on success and stores the number of packets read in packetsSuccess.
 func (a *NdisApi) ReadPacketsUnsorted(packets []*IntermediateBuffer, packetsNum uint32, packetsSuccess *uint32) bool {
 	return a.unsortedRequest(IOCTL_NDISRD_READ_PACKETS_UNSORTED, packets, packetsNum, packetsSuccess)
