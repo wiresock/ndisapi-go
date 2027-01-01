@@ -85,9 +85,9 @@ func (d *fakeDriver) deviceIoControl(_ windows.Handle, code uint32, in *byte, si
 	}
 
 	switch code {
-	case A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.IOCTL_NDISRD_GET_ADAPTER_MODE, A.IOCTL_NDISRD_SET_EVENT:
+	case A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.IOCTL_NDISRD_GET_ADAPTER_MODE, A.IOCTL_NDISRD_SET_EVENT, A.IOCTL_NDISRD_FLUSH_ADAPTER_QUEUE:
 		if d.gone[*(*A.Handle)(unsafe.Pointer(in))] {
-			return windows.ERROR_INVALID_PARAMETER
+			return windows.ERROR_INVALID_HANDLE // as driver 3.8.4 does for an adapter that was removed
 		}
 	}
 

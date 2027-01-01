@@ -144,16 +144,20 @@ func restoreAdapter(adapter *N.NetworkAdapter) error {
 }
 
 // mayBeTunneled reports whether an adapter still needs a reader. This is also the case if its mode is unknown,
-// unless the error says that the driver does not know the adapter any more.
+// unless the driver does not know the adapter any more.
 func mayBeTunneled(adapter *N.NetworkAdapter) bool {
 	mode := A.AdapterMode{AdapterHandle: adapter.GetAdapter()}
 	switch err := adapter.API.GetAdapterMode(&mode); err {
 	case nil:
 		return mode.Flags != 0
-	case windows.ERROR_INVALID_PARAMETER, windows.ERROR_NOT_FOUND, windows.ERROR_FILE_NOT_FOUND:
-		return false
+	case windows.ERROR_INVALID_HANDLE:
+		// Driver 3.8.4 returns this for an adapter that was removed. It is also the error if the NdisApi has just
+		// been closed, but then the list of adapters is not available either.
+		listed, err := checkHandle(adapter)
+		return err != errReassigned && (listed || err != nil)
+	default:
+		return true
 	}
-	return true
 }
 
 // adapterNames returns the names of the listed adapters without the NUL padding.

@@ -451,6 +451,41 @@ func TestFiltersCloseWithoutAdapter(t *testing.T) {
 		d.Unlock()
 		closeInTime(t, filter)
 	})
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, cancel context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.setAdapters("adapter1")
+		d.Lock()
+		d.gone[testAdapter] = true
+		d.Unlock()
+		cancel()
+		eventually(t, "the filter is stopped", func() bool { return filter.GetFilterState() == FilterStateStopped })
+	})
+}
+
+// A request also fails with the error for an adapter that is gone if the NdisApi was closed in the meantime.
+func TestFiltersKeepRunningIfNdisApiIsClosedMeanwhile(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.setAdapters("adapter1")
+		d.Lock()
+		d.onSetMode = func(A.AdapterMode) error {
+			filter.api.Close()
+			return windows.ERROR_GEN_FAILURE
+		}
+		d.Unlock()
+		if filter.Close() == nil || filter.GetFilterState() != FilterStateRunning {
+			t.Error("filter was closed although the adapter is in the tunnel mode")
+		}
+		d.Lock()
+		d.onSetMode = nil
+		d.Unlock()
+		closeInTime(t, filter)
+		d.expectModes(t, 0)
+	})
 }
 
 // An adapter that is only missing in the list may come back in the tunnel mode, so it still needs a reader.
