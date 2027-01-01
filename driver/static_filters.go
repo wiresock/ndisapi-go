@@ -199,7 +199,7 @@ func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) er
 func (f *StaticFilters) withdrawEntries(added []A.StaticFilter) error {
 	var firstErr error
 	for i := len(added) - 1; i >= 0; i-- {
-		if err := f.removeEntries(added[i : i+1]); err != nil && firstErr == nil {
+		if _, err := f.removeEntries(added[i : i+1]); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -221,41 +221,41 @@ func leftBehind(err, withdrawErr error) error {
 
 // removeEntries removes the given entries and returns an error if any of them is left. An entry with the same ID
 // but different conditions is not one of them: the ID was used again after the original entry was gone. Nothing is
-// removed if the driver has several entries with one of the IDs, because it only removes all of them at once.
+// removed if the driver has several entries with one of the IDs, because it only removes all of them at once. If it
+// fails, it also returns the entries that the driver may still have.
 //
 // The driver cannot compare the conditions itself, so this is not safe against a change between the two requests.
-func (f *StaticFilters) removeEntries(entries []A.StaticFilter) error {
+func (f *StaticFilters) removeEntries(entries []A.StaticFilter) (left []A.StaticFilter, err error) {
 	table, err := f.readTable()
 	if err != nil {
-		return err
+		return entries, err
 	}
-	var ids []uint64
+	var found []A.StaticFilter
 	for i := range entries {
-		if findEntry(table, &entries[i]) < 0 {
+		if findEntry(table, &entries[i]) < 0 || containsEntry(found, &entries[i]) {
 			continue
 		}
-		id := entries[i].UniqueFilterID
 		if entries[i].ValidFields&A.FILTER_ID_VALID == 0 {
-			return errNoID
+			return entries, errNoID
 		}
-		if countID(table, id) > 1 {
-			return errAmbiguousID
+		if countID(table, entries[i].UniqueFilterID) > 1 {
+			return entries, errAmbiguousID
 		}
-		ids = append(ids, id)
+		found = append(found, entries[i])
 	}
 
 	// The IPv6 entry goes first, so that a part that is left can still be found by the ID of the filter.
-	for i := len(ids) - 1; i >= 0; i-- {
-		deleteErr := f.NdisApi.DeleteStaticFilterById(ids[i])
+	for i := len(found) - 1; i >= 0; i-- {
+		deleteErr := f.NdisApi.DeleteStaticFilterById(found[i].UniqueFilterID)
 		if deleteErr == nil {
 			continue
 		}
 		// It may be gone already, for example because its process has exited.
-		if table, err = f.readTable(); err != nil || countID(table, ids[i]) > 0 {
-			return fmt.Errorf("failed to remove the filter: %w", deleteErr)
+		if table, err = f.readTable(); err != nil || countID(table, found[i].UniqueFilterID) > 0 {
+			return found[:i+1], fmt.Errorf("failed to remove the filter: %w", deleteErr)
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // RemoveFilter removes a filter at the specified position in the filter list. It also succeeds if the
@@ -274,7 +274,7 @@ func (f *StaticFilters) RemoveFilter(position int) error {
 		return errInvalidPosition
 	}
 
-	if err := f.removeEntries(f.Filters[position].entries); err != nil {
+	if _, err := f.removeEntries(f.Filters[position].entries); err != nil {
 		return err
 	}
 	f.Filters = append(f.Filters[:position], f.Filters[position+1:]...)
@@ -289,6 +289,10 @@ func (f *StaticFilters) RemoveFilter(position int) error {
 // The IPv6 entry of a filter that applies to both IP versions is only removed if it matches the other entry. If
 // it is the only one left, it has to be removed by its own ID, which is the one of the filter with the highest bit
 // set.
+//
+// LoadTable lists the two entries as separate filters if another one is between them. If only one of them can be
+// removed, RemoveFilterById returns an error, and the list no longer has the IPv6 entry if it was the one that was
+// removed. Call RemoveFilterById again to retry.
 func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) error {
 	if uniqueFilterID == 0 {
 		return ErrFilterNotFound
@@ -297,64 +301,94 @@ func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) error {
 	if err != nil {
 		return err
 	}
-	entries := entriesByID(table, uniqueFilterID)
 
 	// Collect everything first, so that either all or nothing is removed if an ID is not unique.
-	var removed, companions []A.StaticFilter
-	left := make([]Filter, 0, len(f.Filters))
+	var removed []A.StaticFilter
+	var loaded []A.StaticFilter // those in removed that may have an IPv6 entry elsewhere
+	matches := make([]bool, len(f.Filters))
+	matched := false
 	for i := range f.Filters {
 		filter := &f.Filters[i]
 		// A generated ID is only known from the driver entries.
-		hasID, isCompanion := len(filter.entries) == 0 && filter.UniqueFilterID == uniqueFilterID, false
+		matches[i] = len(filter.entries) == 0 && filter.UniqueFilterID == uniqueFilterID
 		for j := range filter.entries {
-			hasID = hasID || filter.entries[j].ValidFields&A.FILTER_ID_VALID != 0 && filter.entries[j].UniqueFilterID == uniqueFilterID
-			// It is a filter of its own if the table was loaded without the first entry next to it.
-			isCompanion = isCompanion || len(entries) > 1 && filter.entries[j] == entries[1]
+			matches[i] = matches[i] || hasID(&filter.entries[j], uniqueFilterID)
 		}
-		switch {
-		case hasID:
+		if matches[i] {
+			matched = true
 			removed = append(removed, filter.entries...)
-		case isCompanion:
-			companions = append(companions, filter.entries...)
-		default:
-			left = append(left, *filter)
-		}
-	}
-	if len(removed) > 0 {
-		// If the driver has a different entry with this ID by now, it is one of another application.
-		removed = append(removed, companions...)
-	} else {
-		removed = entries
-	}
-	if len(removed) == 0 && len(left) == len(f.Filters) {
-		return ErrFilterNotFound
-	}
-	if err := f.removeEntries(removed); err != nil {
-		return err
-	}
-	f.Filters = left
-	return nil
-}
-
-// entriesByID returns the entry with the given unique ID, followed by the IPv6 entry that belongs to it.
-func entriesByID(table *A.StaticFilterTable, id uint64) []A.StaticFilter {
-	var entries []A.StaticFilter
-	for i := range table.StaticFilters {
-		entry := withoutStatistics(&table.StaticFilters[i])
-		if entry.ValidFields&A.FILTER_ID_VALID != 0 && entry.UniqueFilterID == id {
-			entries = []A.StaticFilter{entry}
-			break
-		}
-	}
-	if len(entries) > 0 {
-		first := fromStaticFilter(&entries[0])
-		for i := range table.StaticFilters {
-			if isIPv6Companion(first, &table.StaticFilters[i]) {
-				return append(entries, withoutStatistics(&table.StaticFilters[i]))
+			if filter.StaticFilter != nil {
+				loaded = append(loaded, filter.entries...)
 			}
 		}
 	}
-	return entries
+	if len(removed) == 0 {
+		// If the list has the filter and the driver has a different one with this ID by now, that one is of another
+		// application. Otherwise, the ID is all there is.
+		for i := range table.StaticFilters {
+			if hasID(&table.StaticFilters[i], uniqueFilterID) {
+				removed = append(removed, withoutStatistics(&table.StaticFilters[i]))
+				loaded = removed
+				break
+			}
+		}
+	}
+	if len(removed) == 0 && !matched {
+		return ErrFilterNotFound
+	}
+
+	// The IPv6 entry is a filter of its own if the table was loaded without the other one next to it. This does not
+	// depend on what the driver still has, because the IPv6 entry may already have been removed from there.
+	for i := range loaded {
+		companion := companionOf(&loaded[i])
+		if companion == nil {
+			continue
+		}
+		for i := range f.Filters {
+			if len(f.Filters[i].entries) == 1 && f.Filters[i].entries[0] == *companion {
+				matches[i] = true
+			}
+		}
+		if !containsEntry(removed, companion) {
+			removed = append(removed, *companion)
+		}
+	}
+
+	remaining, err := f.removeEntries(removed)
+	filters := make([]Filter, 0, len(f.Filters))
+	for i := range f.Filters {
+		keep := !matches[i]
+		if err != nil {
+			// An IPv6 entry that is gone must not come back with StoreTable. The other one stays in the list as long
+			// as the driver may have any of them, because only its ID tells that they belong together.
+			keep = keep || len(f.Filters[i].entries) == 0
+			for j := range f.Filters[i].entries {
+				entry := &f.Filters[i].entries[j]
+				companion := companionOf(entry)
+				keep = keep || containsEntry(remaining, entry) || companion != nil && containsEntry(remaining, companion)
+			}
+		}
+		if keep {
+			filters = append(filters, f.Filters[i])
+		}
+	}
+	f.Filters = filters
+	return err
+}
+
+// hasID reports whether a driver entry has the given unique ID.
+func hasID(entry *A.StaticFilter, id uint64) bool {
+	return entry.ValidFields&A.FILTER_ID_VALID != 0 && entry.UniqueFilterID == id
+}
+
+// containsEntry reports whether the given entries without statistics include another one.
+func containsEntry(entries []A.StaticFilter, entry *A.StaticFilter) bool {
+	for i := range entries {
+		if entries[i] == *entry {
+			return true
+		}
+	}
+	return false
 }
 
 // RemoveFiltersIf removes filters from the list based on a predicate. Filters that RemoveFilter fails to
@@ -590,7 +624,7 @@ func findEntry(table *A.StaticFilterTable, entry *A.StaticFilter) int {
 func countID(table *A.StaticFilterTable, id uint64) int {
 	count := 0
 	for i := range table.StaticFilters {
-		if table.StaticFilters[i].ValidFields&A.FILTER_ID_VALID != 0 && table.StaticFilters[i].UniqueFilterID == id {
+		if hasID(&table.StaticFilters[i], id) {
 			count++
 		}
 	}
@@ -704,28 +738,37 @@ func isCompanionEntry(entry *A.StaticFilter) bool {
 	return ipv6 != nil && ipv6.ValidFields == A.IP_V6_FILTER_PROTOCOL
 }
 
+// companionOf returns the IPv6 entry, without statistics, of the filter for both IP versions that has the given
+// entry as its first one. It returns nil if the entry cannot be the first one of such a filter.
+func companionOf(first *A.StaticFilter) *A.StaticFilter {
+	if first.ValidFields&A.FILTER_ID_VALID == 0 || first.UniqueFilterID&companionIDFlag != 0 {
+		return nil
+	}
+	merged := fromStaticFilter(first)
+	merged.SourceAddress = net.IPNet{}
+	entries, err := toStaticFilters(merged)
+	if err != nil || len(entries) != 2 {
+		return nil
+	}
+	for i := range entries {
+		entries[i].ValidFields |= A.FILTER_ID_VALID
+		entries[i].UniqueFilterID = first.UniqueFilterID
+	}
+	if entries[0] != withoutStatistics(first) {
+		return nil
+	}
+	entries[1].UniqueFilterID |= companionIDFlag
+	return &entries[1]
+}
+
 // isIPv6Companion reports whether an entry read from the driver is the second one of a filter that was read
 // from the driver as well.
 func isIPv6Companion(first *Filter, entry *A.StaticFilter) bool {
-	if first.StaticFilter == nil || len(first.entries) != 1 || !isCompanionEntry(entry) ||
-		entry.UniqueFilterID != first.entries[0].UniqueFilterID^companionIDFlag {
+	if first.StaticFilter == nil || len(first.entries) != 1 || !isCompanionEntry(entry) {
 		return false
 	}
-	// Check that both entries still are what the filter would be stored as.
-	merged := *first
-	merged.SourceAddress = net.IPNet{}
-	entries, err := toStaticFilters(&merged)
-	if err != nil || len(entries) != 2 {
-		return false
-	}
-	for i, stored := range []*A.StaticFilter{first.StaticFilter, entry} {
-		entries[i].ValidFields |= A.FILTER_ID_VALID
-		entries[i].UniqueFilterID = stored.UniqueFilterID
-		if entries[i] != withoutStatistics(stored) {
-			return false
-		}
-	}
-	return true
+	companion := companionOf(&first.entries[0])
+	return companion != nil && *companion == withoutStatistics(entry)
 }
 
 // assignIDs gives the driver entries of a filter the given unique ID, or a generated one that is not in used if it

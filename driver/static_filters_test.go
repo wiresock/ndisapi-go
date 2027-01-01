@@ -837,6 +837,128 @@ func TestRemoveSplitFilterById(t *testing.T) {
 	table.expect(t, 9, 2)
 }
 
+// Whatever fails or happens in between, a filter that was removed by its ID must not come back with StoreTable, also
+// if its two entries are separate filters in the list.
+func TestRemovedSplitFilterStaysRemoved(t *testing.T) {
+	const processID = 1234
+	withoutID := func(entries []A.StaticFilter, id uint64) []A.StaticFilter {
+		var left []A.StaticFilter
+		for i := range entries {
+			if entries[i].UniqueFilterID != id {
+				left = append(left, entries[i])
+			}
+		}
+		return left
+	}
+	nothing := func(*filterTable) {}
+	type change struct {
+		name string
+		run  func(*filterTable)
+	}
+	changes := []change{
+		{"nothing", nothing},
+		{"exit", func(d *filterTable) { d.exit(processID) }},
+		{"IPv4 entry removed", func(d *filterTable) { d.entries = withoutID(d.entries, 77) }},
+		{"IPv6 entry removed", func(d *filterTable) { d.entries = withoutID(d.entries, 77|companionIDFlag) }},
+	}
+	for _, failure := range []string{"none", "IPv4", "IPv6", "first read", "second read"} {
+		for _, before := range changes {
+			for _, between := range changes {
+				name := failure + ", " + before.name + ", " + between.name
+				table := &filterTable{}
+				filters := table.install(t)
+				filter := numbered(1)
+				filter.Protocol, filter.UniqueFilterID, filter.ProcessID = 17, 77, processID
+				addAll(t, filters, filter, numbered(2))
+				table.entries = []A.StaticFilter{table.entries[0], foreignPorts(9), table.entries[1], table.entries[2]}
+				if _, err := filters.LoadTable(); err != nil {
+					t.Fatal(err)
+				}
+				before.run(table)
+
+				sizes := 0
+				table.onCall = func(code uint32) error {
+					if code == A.IOCTL_NDISRD_GET_PACKET_FILTERS_TABLESIZE {
+						sizes++
+						if failure == "first read" && sizes == 1 || failure == "second read" && sizes == 2 {
+							return windows.ERROR_GEN_FAILURE
+						}
+					}
+					return nil
+				}
+				switch failure {
+				case "IPv4":
+					table.failDeleteID = 77
+				case "IPv6":
+					table.failDeleteID = 77 | companionIDFlag
+				}
+				err := filters.RemoveFilterById(77)
+				table.onCall, table.failDeleteID = nil, 0
+				if err != nil {
+					between.run(table)
+					// The whole filter may be gone by now, and the list with it.
+					if err := filters.RemoveFilterById(77); err != nil && err != ErrFilterNotFound {
+						t.Errorf("%s: %v", name, err)
+					}
+				} else if failure != "none" && before.name == "nothing" && failure != "second read" {
+					t.Errorf("%s: failure was not reported", name)
+				}
+				table.expect(t, 9, 2)
+				filters.expect(t, 9, 2)
+				if err := filters.StoreTable(); err != nil {
+					t.Fatal(err)
+				}
+				table.expect(t, 9, 2)
+				if t.Failed() {
+					t.Fatal(name)
+				}
+			}
+		}
+	}
+}
+
+// The driver may have the IPv6 entry although the list was loaded without it, or the other way round.
+func TestRemoveFilterByIdTakesBothEntries(t *testing.T) {
+	for _, missing := range []int{0, 1} {
+		table := &filterTable{}
+		filters := table.install(t)
+		filter := numbered(1)
+		filter.Protocol, filter.UniqueFilterID = 17, 77
+		addAll(t, filters, filter, numbered(2))
+		all := table.entries
+		table.entries = append([]A.StaticFilter{all[1-missing]}, all[2])
+		if _, err := filters.LoadTable(); err != nil {
+			t.Fatal(err)
+		}
+		table.entries = all
+		if err := filters.RemoveFilterById(77); err != nil {
+			t.Error(err)
+		}
+		table.expect(t, 2)
+		filters.expect(t, 2)
+	}
+}
+
+// A filter for IPv4 only that was added here has no second entry, so a matching one belongs to another application.
+func TestRemoveFilterByIdOfSingleVersion(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	filter := numbered(1)
+	filter.Protocol, filter.UniqueFilterID = 17, 77
+	addAll(t, filters, filter)
+	theirs := table.entries[1]
+	table.entries, filters.Filters = nil, nil
+	filter.SourceAddress = net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
+	addAll(t, filters, filter)
+	table.entries = append(table.entries, theirs)
+	if err := filters.RemoveFilterById(77); err != nil {
+		t.Error(err)
+	}
+	if len(table.entries) != 1 || table.entries[0] != theirs {
+		t.Errorf("driver has %d entries", len(table.entries))
+	}
+}
+
 // foreignPorts returns an entry like numbered, but without a unique ID.
 func foreignPorts(number uint16) A.StaticFilter {
 	filter := numbered(number)
