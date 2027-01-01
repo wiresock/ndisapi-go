@@ -387,6 +387,18 @@ func TestNdisApi_RemoveStaticFilter(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestNdisApi_DeleteStaticFilterById(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
+	filterID := uint64(12345)
+	mockNdis.EXPECT().DeleteStaticFilterById(filterID).Return(nil)
+
+	err := mockNdis.DeleteStaticFilterById(filterID)
+	assert.NoError(t, err)
+}
+
 func TestNdisApi_ResetPacketFilterTable(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

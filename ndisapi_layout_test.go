@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const nativeStaticFilterSize = 184
+const nativeStaticFilterSize = 232
 
 // TestNativeLayout pins the structures shared with the driver to the packed layout declared in
 // include/Common.h of the native SDK.
@@ -54,6 +54,9 @@ func TestNativeLayout(t *testing.T) {
 		{"STATIC_FILTER.m_DataLinkFilter", unsafe.Offsetof(filter.DataLinkFilter), 56},
 		{"STATIC_FILTER.m_NetworkFilter", unsafe.Offsetof(filter.NetworkFilter), 80},
 		{"STATIC_FILTER.m_TransportFilter", unsafe.Offsetof(filter.TransportFilter), 164},
+		{"STATIC_FILTER.m_ulProcessId", unsafe.Offsetof(filter.ProcessID), 184},
+		{"STATIC_FILTER.m_ulUniqueFilterId", unsafe.Offsetof(filter.UniqueFilterID), 192},
+		{"STATIC_FILTER.m_ulReserved", unsafe.Offsetof(filter.Reserved), 200},
 		{"FAST_IO_SECTION.fast_io_packets", unsafe.Offsetof(section.FastIOPackets), 8},
 		{"FAST_IO_SECTION.fast_io_packets stride", unsafe.Sizeof(section.FastIOPackets[0]), 1566},
 		{"INITIALIZE_FAST_IO_PARAMS", uintptr(initializeFastIOParamsSize), unsafe.Sizeof(uintptr(0)) + 4},
@@ -89,6 +92,42 @@ func TestInsertStaticFilterSendsPackedRequest(t *testing.T) {
 	}
 	if err := (&NdisApi{}).InsertStaticFilter(nil, 0); err == nil {
 		t.Error("nil filter was accepted")
+	}
+}
+
+func TestDeleteStaticFilterById(t *testing.T) {
+	const id = uint64(0x1122334455667788)
+	called := false
+	mockDeviceIoControl(t, func(_ windows.Handle, code uint32, in *byte, sizeIn uint32, _ *byte, _ uint32, _ *uint32, _ *windows.Overlapped) error {
+		called = true
+		if code != 0x83002154 || sizeIn != 8 || *(*uint64)(unsafe.Pointer(in)) != id {
+			t.Errorf("unexpected request %#x of %d bytes", code, sizeIn)
+		}
+		return nil
+	})
+	if err := (&NdisApi{}).DeleteStaticFilterById(id); err != nil || !called {
+		t.Fatalf("err = %v, called = %v", err, called)
+	}
+}
+
+// The native SDK refuses the reserved adapter value, since replacing it with zero would apply the
+// filter to all adapters.
+func TestUnmappedAdapterIsRejected(t *testing.T) {
+	mockDeviceIoControl(t, func(windows.Handle, uint32, *byte, uint32, *byte, uint32, *uint32, *windows.Overlapped) error {
+		t.Error("request reached the driver")
+		return nil
+	})
+	api := &NdisApi{}
+	filter := &StaticFilter{Adapter: Handle{0xFF, 0xFF, 0xFF, 0xFF}}
+	for name, err := range map[string]error{
+		"front":  api.AddStaticFilterFront(filter),
+		"back":   api.AddStaticFilterBack(filter),
+		"insert": api.InsertStaticFilter(filter, 0),
+		"table":  api.SetPacketFilterTable(&StaticFilterTable{StaticFilters: []StaticFilter{{}, *filter}}),
+	} {
+		if err != windows.ERROR_INVALID_HANDLE {
+			t.Errorf("%s: err = %v, want %v", name, err, windows.ERROR_INVALID_HANDLE)
+		}
 	}
 }
 

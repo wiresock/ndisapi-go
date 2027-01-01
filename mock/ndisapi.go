@@ -104,6 +104,20 @@ func (mr *MockNdisApiInterfaceMockRecorder) ConvertWindows2000AdapterName(adapte
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ConvertWindows2000AdapterName", reflect.TypeOf((*MockNdisApiInterface)(nil).ConvertWindows2000AdapterName), adapterName)
 }
 
+// DeleteStaticFilterById mocks base method.
+func (m *MockNdisApiInterface) DeleteStaticFilterById(uniqueFilterID uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteStaticFilterById", uniqueFilterID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteStaticFilterById indicates an expected call of DeleteStaticFilterById.
+func (mr *MockNdisApiInterfaceMockRecorder) DeleteStaticFilterById(uniqueFilterID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteStaticFilterById", reflect.TypeOf((*MockNdisApiInterface)(nil).DeleteStaticFilterById), uniqueFilterID)
+}
+
 // DeviceIoControl mocks base method.
 func (m *MockNdisApiInterface) DeviceIoControl(service uint32, in unsafe.Pointer, sizeIn uint32, out unsafe.Pointer, sizeOut uint32, SizeRet *uint32, overlapped *windows.Overlapped) error {
 	m.ctrl.T.Helper()
@@ -1041,6 +1055,20 @@ func (m *MockNdisApiStaticFilters) AddStaticFilterFront(filter *ndisapi_go.Stati
 func (mr *MockNdisApiStaticFiltersMockRecorder) AddStaticFilterFront(filter interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddStaticFilterFront", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).AddStaticFilterFront), filter)
+}
+
+// DeleteStaticFilterById mocks base method.
+func (m *MockNdisApiStaticFilters) DeleteStaticFilterById(uniqueFilterID uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteStaticFilterById", uniqueFilterID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteStaticFilterById indicates an expected call of DeleteStaticFilterById.
+func (mr *MockNdisApiStaticFiltersMockRecorder) DeleteStaticFilterById(uniqueFilterID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteStaticFilterById", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).DeleteStaticFilterById), uniqueFilterID)
 }
 
 // DisablePacketFilterCache mocks base method.

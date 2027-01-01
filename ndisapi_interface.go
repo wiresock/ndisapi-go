@@ -60,6 +60,7 @@ type NdisApiStaticFilters interface {
 	AddStaticFilterBack(filter *StaticFilter) error
 	InsertStaticFilter(filter *StaticFilter, position uint32) error
 	RemoveStaticFilter(index uint32) error
+	DeleteStaticFilterById(uniqueFilterID uint64) error
 	ResetPacketFilterTable() error
 	GetPacketFilterTableSize() (uint32, error)
 	GetPacketFilterTable(uint32) (*StaticFilterTable, error)

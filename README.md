@@ -21,7 +21,7 @@ A Go library providing a comprehensive user-mode interface to the Windows Packet
 - **Operating System**: Windows 10 or later (64-bit).
   - Windows 7, 8 or 8.1 are not officially supported but should work on 64bit.
 - **Go Version**: Go 1.18 or later
-- **Windows Packet Filter Driver**: The driver must be installed on the system.
+- **Windows Packet Filter Driver**: The driver must be installed on the system. This version of the library matches driver version 3.8.4.
 - **Permissions**: Administrator privileges are required to interact with network drivers and interfaces.
 
 ## Installation
@@ -116,6 +116,10 @@ func main() {
 	}
 }
 ```
+
+### Static filter actions and observation copies
+
+`FilterActionPassRedirect` and `FilterActionDropRedirect` static filters pass or drop the original packet in the driver, and deliver a copy of it to the application. This applies in every adapter mode, including the tunnel mode used by the packet filters of this library. Return `FilterActionDrop` from the packet callback for such copies, otherwise the copy is put back into the network flow. `IntermediateBuffer.FilterID` identifies the static filter that matched the packet.
 
 ### Closing a packet filter
 
