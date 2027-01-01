@@ -85,7 +85,7 @@ func NewFastIOPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpA
 }
 
 // initFilter registers the shared memory and switches the adapter to the tunnel mode. If it fails, the
-// caller must reset the packet event and call release.
+// caller must call release.
 func (f *FastIOPacketFilter) initFilter() error {
 	f.packetBuffer = make([]A.IntermediateBuffer, fastIOPacketBlock)
 	f.writeAdapterRequest = make([]*A.IntermediateBuffer, 0, fastIOPacketBlock)
@@ -102,12 +102,6 @@ func (f *FastIOPacketFilter) initFilter() error {
 		return fmt.Errorf("failed to open the driver for fast IO: %w", err)
 	}
 
-	if f.waitOnPoll {
-		if err := f.networkInterfaces[f.adapter].SetPacketEvent(); err != nil {
-			return err
-		}
-	}
-
 	if !f.registrationOwner.InitializeFastIo((*A.InitializeFastIOSection)(f.section(0)), fastIOSize) {
 		return errors.New("failed to initialize fast IO")
 	}
@@ -118,7 +112,15 @@ func (f *FastIOPacketFilter) initFilter() error {
 		}
 	}
 
-	return f.networkInterfaces[f.adapter].SetMode(A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL)
+	const mode = A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL
+	adapter := f.networkInterfaces[f.adapter]
+	if f.waitOnPoll {
+		return activateAdapter(adapter, mode)
+	}
+	if _, err := checkHandle(adapter); err != nil {
+		return err
+	}
+	return adapter.SetMode(mode)
 }
 
 // release frees the shared memory and the buffers. The worker must not be running.
@@ -183,14 +185,7 @@ func (f *FastIOPacketFilter) StartFilter(adapterIdx int) error {
 
 	f.adapter = adapterIdx
 
-	if _, err := checkHandle(f.networkInterfaces[f.adapter]); err != nil {
-		f.filterState.store(FilterStateStopped)
-		return err
-	}
 	if err := f.initFilter(); err != nil {
-		if f.waitOnPoll {
-			_ = f.networkInterfaces[f.adapter].ResetPacketEvent()
-		}
 		f.release()
 		f.filterState.store(FilterStateStopped)
 		return err

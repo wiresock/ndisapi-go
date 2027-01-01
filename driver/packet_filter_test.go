@@ -470,6 +470,64 @@ func TestFiltersKeepRunningForUnlistedAdapter(t *testing.T) {
 	})
 }
 
+// If the driver does not tell the mode of such an adapter either, it may still be tunneled.
+func TestFiltersKeepRunningIfModeIsUnknown(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.setAdapters("adapter1")
+		d.Lock()
+		d.onSetMode = func(A.AdapterMode) error { return windows.ERROR_GEN_FAILURE }
+		d.Unlock()
+		d.fail(A.IOCTL_NDISRD_GET_ADAPTER_MODE, testAdapter)
+		if filter.Close() == nil || filter.GetFilterState() != FilterStateRunning {
+			t.Error("filter was closed although the adapter may be in the tunnel mode")
+		}
+		d.fail(0, A.Handle{})
+		d.Lock()
+		d.onSetMode = nil
+		d.Unlock()
+		closeInTime(t, filter)
+		d.expectModes(t, 0)
+	})
+}
+
+// A Fast I/O filter that fails to start must not clear the packet event of the filter that reads the adapter.
+func TestFastIOFailedStartKeepsEventOfOtherFilter(t *testing.T) {
+	d := newFakeDriver(t, "adapter0")
+	first, err := NewSimplePacketFilter(context.Background(), &A.NdisApi{}, d.adapterList(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.StartFilter(0); err != nil {
+		t.Fatal(err)
+	}
+	defer closeInTime(t, first)
+	event := d.event(testAdapter)
+
+	second, err := NewFastIOPacketFilter(context.Background(), &A.NdisApi{}, d.adapterList(), nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openFake := openDriver
+	openDriver = func() (*A.NdisApi, error) { return nil, windows.ERROR_ACCESS_DENIED }
+	if second.StartFilter(0) == nil {
+		t.Error("filter was started without a driver handle")
+	}
+	openDriver = openFake
+	for _, code := range []uint32{A.IOCTL_NDISRD_INITIALIZE_FAST_IO, A.IOCTL_NDISRD_ADD_SECOND_FAST_IO_SECTION, A.IOCTL_NDISRD_SET_EVENT} {
+		d.fail(code, A.Handle{})
+		if second.StartFilter(0) == nil {
+			t.Errorf("filter was started although request %#x has failed", code)
+		}
+		d.fail(0, A.Handle{})
+	}
+	if d.event(testAdapter) != event {
+		t.Error("the packet event of the other filter was changed")
+	}
+}
+
 // Nobody can read the packets once the NdisApi is closed, so the filter must restore the adapter and stop.
 func TestFiltersCloseAfterNdisApi(t *testing.T) {
 	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, cancel context.CancelFunc, filter testFilter, _ *int32) {

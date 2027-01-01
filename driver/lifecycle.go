@@ -92,7 +92,8 @@ func checkHandle(adapter *N.NetworkAdapter) (listed bool, err error) {
 	return listed, nil
 }
 
-// activateAdapter switches an adapter to the tunnel mode.
+// activateAdapter switches an adapter to the tunnel mode. If it fails, the packet event is only reset if it was
+// set here, because another filter may be using the adapter.
 func activateAdapter(adapter *N.NetworkAdapter, mode uint32) error {
 	_, err := checkHandle(adapter)
 	if err == nil {
@@ -135,18 +136,24 @@ func restoreAdapter(adapter *N.NetworkAdapter) error {
 		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
 	}
 
-	// An adapter that is not listed may just have lost its TCP/IP binding and come back later. It only counts as
-	// gone if the driver does not know its handle any more.
-	if err := adapter.Close(); err != nil && (listed || isTunneled(adapter)) {
+	// An adapter that is not listed may just have lost its TCP/IP binding and come back later.
+	if err := adapter.Close(); err != nil && (listed || mayBeTunneled(adapter)) {
 		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
 	}
 	return nil
 }
 
-// isTunneled reports whether the driver knows an adapter and has not switched it back to its original mode.
-func isTunneled(adapter *N.NetworkAdapter) bool {
+// mayBeTunneled reports whether an adapter still needs a reader. This is also the case if its mode is unknown,
+// unless the error says that the driver does not know the adapter any more.
+func mayBeTunneled(adapter *N.NetworkAdapter) bool {
 	mode := A.AdapterMode{AdapterHandle: adapter.GetAdapter()}
-	return adapter.API.GetAdapterMode(&mode) == nil && mode.Flags != 0
+	switch err := adapter.API.GetAdapterMode(&mode); err {
+	case nil:
+		return mode.Flags != 0
+	case windows.ERROR_INVALID_PARAMETER, windows.ERROR_NOT_FOUND, windows.ERROR_FILE_NOT_FOUND:
+		return false
+	}
+	return true
 }
 
 // adapterNames returns the names of the listed adapters without the NUL padding.
