@@ -31,10 +31,11 @@ type Filter struct {
 	// ProcessID makes the driver remove the filter when the given process exits, unless it is zero.
 	// StaticFilters.Filters is not updated in this case until StaticFilters.Sync is called.
 	ProcessID uint64
-	// UniqueFilterID identifies the filter for StaticFilters.RemoveFilterById, unless it is zero. It must
-	// be unique even if the highest bit is ignored, because that bit marks the IPv6 entry of a filter that
-	// applies to both IP versions. Values with 0x4E444753 in the upper half are reserved for filters without
-	// such an ID.
+	// UniqueFilterID identifies the filter for StaticFilters.RemoveFilterById, unless it is zero. It must be
+	// unique among all filters in the driver, including those of other applications, because the driver
+	// removes filters by this ID. A filter with an ID that is in use is refused. The highest bit must not be
+	// set, as it marks the IPv6 entry of a filter that applies to both IP versions. Values with 0x4E444753 in
+	// the upper half are reserved for filters without such an ID.
 	UniqueFilterID uint64
 
 	// entryIDs are the unique IDs of the driver entries of this filter.

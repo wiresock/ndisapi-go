@@ -4,6 +4,7 @@ package driver
 
 import (
 	"context"
+	"math/rand"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -565,5 +566,63 @@ func TestReadFastIOSection(t *testing.T) {
 	cancel()
 	if n := readFastIOSection(ctx, section, packets); n != 0 {
 		t.Errorf("canceled read returned %d packets", n)
+	}
+}
+
+// Whatever fails, an adapter must not be in the tunnel mode without a filter that reads its packets.
+func TestMultiFilterUnderRandomFailures(t *testing.T) {
+	names := []string{"adapter0", "adapter1", "adapter2"}
+	for seed := int64(0); seed < 30; seed++ {
+		random := rand.New(rand.NewSource(seed))
+		d := newFakeDriver(t, names...)
+		filter := newMultiFilter(t, d)
+		for step := 0; step < 40; step++ {
+			d.Lock()
+			d.failCode, d.failAdapter = 0, A.Handle{}
+			if random.Intn(2) == 0 {
+				d.failCode = []uint32{A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.IOCTL_NDISRD_SET_EVENT, A.IOCTL_NDISRD_GET_TCPIP_INTERFACES}[random.Intn(3)]
+				if d.failCode != A.IOCTL_NDISRD_GET_TCPIP_INTERFACES {
+					d.failAdapter = A.Handle{'0' + byte(random.Intn(3))}
+				}
+			}
+			d.Unlock()
+			name := names[random.Intn(3)]
+			operation := random.Intn(6)
+			var err error
+			switch operation {
+			case 0:
+				err = filter.StartFilter()
+			case 1:
+				err = filter.StartFilter(uint32(random.Intn(3)))
+			case 2:
+				err = filter.FilterNetworkAdapter(name)
+			case 3:
+				err = filter.UnfilterNetworkAdapter(name)
+			case 4:
+				err = filter.UpdateAdaptersFilterState()
+			case 5:
+				err = filter.Close()
+			}
+
+			running := filter.GetFilterState() == FilterStateRunning
+			for i := range names {
+				handle := A.Handle{'0' + byte(i)}
+				if d.mode(handle) != 0 && (!running || d.event(handle) == 0) {
+					t.Fatalf("seed %d, step %d, operation %d: %s is blocked", seed, step, operation, names[i])
+				}
+				if err == nil && (operation == 3 || operation == 4) && names[i] == name &&
+					d.mode(handle) != 0 && !containsName(filter.GetFilteredAdapters(), name) {
+					t.Fatalf("seed %d, step %d, operation %d: %s was not restored", seed, step, operation, names[i])
+				}
+			}
+			if operation == 5 && err == nil && running {
+				t.Fatalf("seed %d, step %d: filter is still running", seed, step)
+			}
+		}
+		d.fail(0, A.Handle{})
+		if err := filter.Close(); err != nil && err != errNotRunning {
+			t.Fatal(err)
+		}
+		d.expectModes(t, 0, 0, 0)
 	}
 }

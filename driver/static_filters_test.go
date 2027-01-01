@@ -4,6 +4,7 @@ package driver
 
 import (
 	"encoding/binary"
+	"math/rand"
 	"net"
 	"reflect"
 	"testing"
@@ -105,6 +106,10 @@ type filterTable struct {
 	version  uint32
 	reported uint32 // added to the reported table size
 	failCode uint32 // this request fails
+	onCall   func(code uint32) error
+
+	failDeleteID    uint64 // the entry with this ID cannot be deleted
+	refuseDuplicate bool   // entries with an ID in use are refused, which the driver is not documented to do
 
 	// afterRead runs after the table was read, for example to let a process exit at that moment.
 	afterRead func()
@@ -121,6 +126,9 @@ func (d *filterTable) install(t *testing.T) *StaticFilters {
 		}
 		var entry A.StaticFilter
 		copy((*[size]byte)(unsafe.Pointer(&entry))[:], (*[size]byte)(in)[:])
+		if d.refuseDuplicate && findEntry(&A.StaticFilterTable{StaticFilters: d.entries}, entry.UniqueFilterID) >= 0 {
+			return windows.ERROR_ALREADY_EXISTS
+		}
 		d.entries = append(d.entries[:index:index], append([]A.StaticFilter{entry}, d.entries[index:]...)...)
 		return nil
 	}
@@ -132,9 +140,14 @@ func (d *filterTable) install(t *testing.T) *StaticFilters {
 		return nil
 	}
 
-	winio.DeviceIoControl = func(_ windows.Handle, code uint32, in *byte, sizeIn uint32, out *byte, _ uint32, returned *uint32, _ *windows.Overlapped) error {
+	winio.DeviceIoControl = func(_ windows.Handle, code uint32, in *byte, sizeIn uint32, out *byte, sizeOut uint32, returned *uint32, _ *windows.Overlapped) error {
 		if d.failCode != 0 && code == d.failCode {
 			return windows.ERROR_GEN_FAILURE
+		}
+		if d.onCall != nil {
+			if err := d.onCall(code); err != nil {
+				return err
+			}
 		}
 		switch code {
 		case A.IOCTL_NDISRD_GET_VERSION:
@@ -149,7 +162,11 @@ func (d *filterTable) install(t *testing.T) *StaticFilters {
 		case A.IOCTL_NDISRD_REMOVE_FILTER_BY_INDEX:
 			return remove(int(*(*uint32)(unsafe.Pointer(in))))
 		case A.IOCTL_NDISRD_DELETE_FILTER_BY_ID:
-			return remove(findEntry(&A.StaticFilterTable{StaticFilters: d.entries}, *(*uint64)(unsafe.Pointer(in))))
+			id := *(*uint64)(unsafe.Pointer(in))
+			if d.failDeleteID != 0 && id == d.failDeleteID {
+				return windows.ERROR_GEN_FAILURE
+			}
+			return remove(findEntry(&A.StaticFilterTable{StaticFilters: d.entries}, id))
 		case A.IOCTL_NDISRD_RESET_PACKET_FILTERS:
 			d.entries = nil
 			d.resets++
@@ -166,11 +183,15 @@ func (d *filterTable) install(t *testing.T) *StaticFilters {
 			*returned = 4
 		case A.IOCTL_NDISRD_GET_PACKET_FILTERS:
 			table := (*[1 << 20]byte)(unsafe.Pointer(out))
-			binary.LittleEndian.PutUint32(table[:], uint32(len(d.entries)))
-			for i := range d.entries {
+			count := (int(sizeOut) - 8) / size
+			if count > len(d.entries) {
+				count = len(d.entries)
+			}
+			binary.LittleEndian.PutUint32(table[:], uint32(count))
+			for i := 0; i < count; i++ {
 				copy(table[8+i*size:], (*[size]byte)(unsafe.Pointer(&d.entries[i]))[:])
 			}
-			*returned = uint32(8 + len(d.entries)*size)
+			*returned = uint32(8 + count*size)
 			if d.afterRead != nil {
 				d.afterRead()
 			}
@@ -409,16 +430,21 @@ func TestRemoveFilterByIdWithoutListEntry(t *testing.T) {
 	both.Protocol, both.UniqueFilterID = 17, 77
 	single.UniqueFilterID = 78
 	addAll(t, first, both, single, numbered(3))
-	companion := numbered(4)
-	companion.Protocol, companion.UniqueFilterID = 17, 78^companionIDFlag
-	if first.AddFilterBack(&companion) {
-		t.Error("filter was added although its second entry has an ID in use")
+	reserved := numbered(4)
+	reserved.UniqueFilterID = 1<<63 | 79
+	if first.AddFilterBack(&reserved) {
+		t.Error("filter with a reserved ID was added")
 	}
-	companion.Protocol = 0 // similar IDs do not make two filters one
-	addAll(t, first, companion)
+	foreign := foreignPorts(4) // similar IDs do not make two entries one filter
+	foreign.ValidFields |= A.FILTER_ID_VALID
+	foreign.UniqueFilterID = 1<<63 | 78
+	table.entries = append(table.entries, foreign)
 
 	// As if the application was restarted, without LoadTable.
 	restarted := &StaticFilters{NdisApi: first.NdisApi}
+	if restarted.AddFilterBack(&single) || restarted.InsertFilter(&both, 0) {
+		t.Error("filter was added although its ID is in use")
+	}
 	table.failCode = A.IOCTL_NDISRD_DELETE_FILTER_BY_ID
 	if restarted.RemoveFilterById(77) || restarted.RemoveFilterById(5) {
 		t.Error("failure was not reported")
@@ -428,10 +454,114 @@ func TestRemoveFilterByIdWithoutListEntry(t *testing.T) {
 		t.Error("filter was not removed")
 	}
 	table.expect(t, 2, 3, 4)
-	if !restarted.RemoveFilterById(78) {
+	if !restarted.RemoveFilterById(78) || restarted.RemoveFilterById(78) {
 		t.Error("filter was not removed")
 	}
 	table.expect(t, 3, 4)
+}
+
+// If only one of the two entries can be removed, the other one must still be removable by the ID of the
+// filter, also after the table is loaded or stored again.
+func TestRemoveFilterAfterPartialFailure(t *testing.T) {
+	for _, generated := range []bool{false, true} {
+		for failing := 0; failing < 2; failing++ {
+			for _, step := range []string{"retry", "load", "store", "restart"} {
+				table := &filterTable{}
+				filters := table.install(t)
+				filter := numbered(1)
+				filter.Protocol = 17
+				if !generated {
+					filter.UniqueFilterID = 77
+				}
+				addAll(t, filters, filter, numbered(2))
+				id := table.entries[0].UniqueFilterID
+				table.failDeleteID = table.entries[failing].UniqueFilterID
+				if filters.RemoveFilter(0) {
+					t.Fatal("failure was not reported")
+				}
+				table.failDeleteID = 0
+
+				if step == "load" || step == "store" {
+					if _, err := filters.LoadTable(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if step == "store" {
+					if err := filters.StoreTable(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if step == "restart" {
+					filters = &StaticFilters{NdisApi: filters.NdisApi}
+				}
+				if step == "retry" && generated {
+					if !filters.RemoveFilter(0) {
+						t.Error("filter was not removed")
+					}
+				} else if !filters.RemoveFilterById(id) && !generated {
+					t.Errorf("entry %d, %s: filter was not removed by its ID", failing, step)
+				}
+				if !generated || step == "retry" {
+					table.expect(t, 2)
+				}
+			}
+		}
+	}
+
+	// A table that only has the second entry, however this has happened.
+	table := &filterTable{}
+	filters := table.install(t)
+	filter := numbered(1)
+	filter.Protocol, filter.UniqueFilterID = 17, 77
+	addAll(t, filters, filter, numbered(2))
+	table.entries = table.entries[1:]
+	for _, step := range []func() error{
+		func() error { _, err := filters.LoadTable(); return err }, filters.StoreTable,
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !filters.RemoveFilterById(77) {
+		t.Error("remaining entry was not removed")
+	}
+	filters.expect(t, 2)
+	table.expect(t, 2)
+}
+
+// A failed insertion must only take back what it has added itself.
+func TestFailedInsertKeepsFiltersOfOthers(t *testing.T) {
+	for name, test := range map[string]struct {
+		protocol        uint8
+		refuseDuplicate bool
+	}{
+		"refused": {0, true}, "accepted": {0, false}, "refused_both": {17, true}, "accepted_both": {17, false},
+	} {
+		table := &filterTable{refuseDuplicate: test.refuseDuplicate}
+		filters := table.install(t)
+		addAll(t, filters, numbered(1), numbered(2))
+		theirs := foreignPorts(100)
+		theirs.ValidFields |= A.FILTER_ID_VALID
+		theirs.UniqueFilterID = 77
+		reads := 0
+		table.afterRead = func() {
+			if reads++; reads == 2 { // after the ID was checked
+				table.entries = append([]A.StaticFilter{theirs}, table.entries...)
+			}
+		}
+		inserted := numbered(9)
+		inserted.Protocol, inserted.UniqueFilterID = test.protocol, 77
+		if filters.InsertFilter(&inserted, 1) {
+			t.Errorf("%s: filter was inserted although its ID is in use", name)
+		}
+		if len(table.entries) == 0 || table.entries[0] != theirs {
+			t.Errorf("%s: the filter of the other application was removed", name)
+		}
+		if test.refuseDuplicate {
+			table.expect(t, 100, 1, 2)
+		}
+		filters.expect(t, 1, 2)
+	}
 }
 
 func TestRemoveSplitFilterById(t *testing.T) {
@@ -461,6 +591,24 @@ func foreignPorts(number uint16) A.StaticFilter {
 		panic(err)
 	}
 	return entries[0]
+}
+
+func TestLoadTableWhileItGrows(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	addAll(t, filters, numbered(1))
+	growth := 40
+	table.onCall = func(code uint32) error {
+		if code == A.IOCTL_NDISRD_GET_PACKET_FILTERS {
+			for ; growth > 0; growth-- {
+				table.entries = append(table.entries, foreignPorts(2))
+			}
+		}
+		return nil
+	}
+	if _, err := filters.LoadTable(); err != nil || len(filters.Filters) != 41 {
+		t.Errorf("loaded %d filters, err = %v", len(filters.Filters), err)
+	}
 }
 
 func TestLoadAndStoreTable(t *testing.T) {
@@ -634,6 +782,129 @@ func TestRemoveFilterWithoutID(t *testing.T) {
 	for i, want := range foreignEntries()[2:] {
 		if table.entries[i].NetworkFilter != want.NetworkFilter {
 			t.Errorf("entry %d was replaced", i)
+		}
+	}
+}
+
+// Runs random changes while requests fail, processes exit and another application changes the table.
+func TestStaticFiltersUnderRandomFailures(t *testing.T) {
+	const foreignBase, processID = 1000, 1234
+	for seed := int64(0); seed < 300; seed++ {
+		random := rand.New(rand.NewSource(seed))
+		table := &filterTable{}
+		filters := table.install(t)
+		failures := random.Intn(4) // in percent
+		next, deleteFailed := uint16(1), false
+		var foreign []uint16
+		table.onCall = func(code uint32) error {
+			if random.Intn(100) < failures {
+				deleteFailed = deleteFailed || code == A.IOCTL_NDISRD_DELETE_FILTER_BY_ID || code == A.IOCTL_NDISRD_GET_PACKET_FILTERS ||
+					code == A.IOCTL_NDISRD_GET_PACKET_FILTERS_TABLESIZE
+				return windows.ERROR_GEN_FAILURE
+			}
+			switch random.Intn(20) {
+			case 0:
+				table.exit(processID)
+			case 1:
+				number := uint16(foreignBase + len(foreign))
+				foreign = append([]uint16{number}, foreign...)
+				table.entries = append([]A.StaticFilter{foreignPorts(number)}, table.entries...)
+			}
+			return nil
+		}
+
+		for step := 0; step < 30; step++ {
+			deleteFailed = false
+			before := append([]Filter(nil), filters.Filters...)
+			filter := numbered(next)
+			next++
+			filter.Protocol = uint8(random.Intn(2)) * 17
+			filter.UniqueFilterID = uint64(random.Intn(2)) * uint64(next)
+			filter.ProcessID = uint64(random.Intn(2)) * processID
+			position := random.Intn(len(before) + 1)
+			change, success := 0, false
+			switch operation := random.Intn(6); {
+			case operation < 4:
+				change, success = 1, filters.InsertFilter(&filter, position)
+			case position == len(before):
+			case operation == 4 || before[position].UniqueFilterID == 0:
+				change, success = -1, filters.RemoveFilter(position)
+			default:
+				change, success = -1, filters.RemoveFilterById(before[position].UniqueFilterID)
+			}
+			if !success {
+				change = 0
+			}
+			if len(filters.Filters) != len(before)+change {
+				t.Fatalf("seed %d, step %d: %d filters after %d, change %d", seed, step, len(filters.Filters), len(before), change)
+			}
+
+			// The driver has the filters of the list in the same order, those of the other application, and
+			// nothing else unless removing something has failed.
+			positions := map[uint16]int{}
+			for i := range filters.Filters {
+				positions[filters.Filters[i].SourcePort[0]] = i
+			}
+			last := -1
+			var others []uint16
+			for i := range table.entries {
+				number := table.entries[i].TransportFilter.GetTCPUDP().SourcePort.StartRange
+				if number >= foreignBase {
+					others = append(others, number)
+					continue
+				}
+				current, listed := positions[number]
+				if !listed {
+					if !deleteFailed {
+						t.Fatalf("seed %d, step %d: filter %d is left in the driver", seed, step, number)
+					}
+					continue
+				}
+				if current < last {
+					t.Fatalf("seed %d, step %d: filter %d is in the wrong place", seed, step, number)
+				}
+				last = current
+			}
+			if !reflect.DeepEqual(others, foreign) {
+				t.Fatalf("seed %d, step %d: filters of the other application are %v, want %v", seed, step, others, foreign)
+			}
+			if deleteFailed {
+				// Drop what is left in the driver, so that the next step can be checked again.
+				var entries []A.StaticFilter
+				for i := range table.entries {
+					number := table.entries[i].TransportFilter.GetTCPUDP().SourcePort.StartRange
+					if _, listed := positions[number]; listed || number >= foreignBase {
+						entries = append(entries, table.entries[i])
+					}
+				}
+				table.entries = entries
+			}
+		}
+
+		// Filters with an ID can be removed by it after the table was loaded, even if only a part is left.
+		table.onCall = nil
+		for i := 0; i < len(table.entries); i++ {
+			if random.Intn(4) == 0 && table.entries[i].UniqueFilterID != 0 {
+				table.entries = append(table.entries[:i:i], table.entries[i+1:]...)
+			}
+		}
+		if _, err := filters.LoadTable(); err != nil {
+			t.Fatal(err)
+		}
+		for id := uint64(1); id <= uint64(next); id++ {
+			left := findEntry(&A.StaticFilterTable{StaticFilters: table.entries}, id) >= 0 ||
+				findEntry(&A.StaticFilterTable{StaticFilters: table.entries}, id|companionIDFlag) >= 0
+			if filters.RemoveFilterById(id) != left {
+				t.Fatalf("seed %d: removing filter %d returned %v", seed, id, !left)
+			}
+		}
+		if _, err := filters.LoadTable(); err != nil {
+			t.Fatal(err)
+		}
+		for i := range table.entries {
+			if id := table.entries[i].UniqueFilterID; id != 0 && !isGeneratedID(id) {
+				t.Fatalf("seed %d: an entry with ID %#x is left", seed, id)
+			}
 		}
 	}
 }

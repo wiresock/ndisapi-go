@@ -128,6 +128,7 @@ func main() {
 - The driver removes a filter with a `ProcessID` when that process exits. Call `StaticFilters.Sync` to drop such filters from the Go list. Adding, inserting and removing other filters works without it.
 - `LoadTable` followed by `StoreTable` keeps all conditions, including those that a `driver.Filter` cannot express, such as address ranges, TCP flags and ICMP types.
 - Filters are removed by their unique ID, which this library gives to every filter it stores. `RemoveFilter` fails for loaded filters of other applications that have no ID. Call `StoreTable` first to store them with one.
+- A `UniqueFilterID` must be unique among all filters in the driver, including those of other applications. Adding a filter with an ID that is in use fails. An application can remove its filters with `RemoveFilterById` after a restart, before it adds them again.
 
 ### Closing a packet filter
 

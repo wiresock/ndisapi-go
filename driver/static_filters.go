@@ -82,7 +82,7 @@ func (f *StaticFilters) AddFilterFront(filter *Filter) bool {
 	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		if err := f.NdisApi.AddStaticFilterFront(&entries[i]); err != nil {
-			f.deleteEntries(entries[i+1:])
+			f.withdrawEntries(entries[i+1:])
 			return false
 		}
 	}
@@ -98,7 +98,7 @@ func (f *StaticFilters) AddFilterBack(filter *Filter) bool {
 	}
 	for i := range entries {
 		if err := f.NdisApi.AddStaticFilterBack(&entries[i]); err != nil {
-			f.deleteEntries(entries[:i])
+			f.withdrawEntries(entries[:i])
 			return false
 		}
 	}
@@ -136,11 +136,8 @@ func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bo
 	// The driver only inserts by index, which is wrong if a process exits or another application changes the
 	// table after it was read. This is rare, so the result is checked and the insertion is repeated if needed.
 	for attempt := 0; attempt < 5; attempt++ {
-		if attempt > 0 {
-			f.deleteEntries(entries)
-		}
 		table, err := f.readTable()
-		if err != nil {
+		if err != nil || containsEntry(table, entries) {
 			return false
 		}
 		located := f.locate(table)
@@ -148,34 +145,88 @@ func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bo
 		if index >= 0 && lastEntry(located[:position]) > index {
 			return false
 		}
-		for i := len(entries) - 1; i >= 0; i-- {
+
+		var added []A.StaticFilter
+		for i := range entries {
+			entry := entries[i]
 			if index < 0 {
-				err = f.NdisApi.AddStaticFilterBack(&entries[len(entries)-1-i])
+				err = f.NdisApi.AddStaticFilterBack(&entry)
 			} else {
-				err = f.NdisApi.InsertStaticFilter(&entries[i], uint32(index))
+				entry = entries[len(entries)-1-i] // each one goes in front of the previous one
+				err = f.NdisApi.InsertStaticFilter(&entry, uint32(index))
 			}
 			if err != nil {
-				break
+				break // the index may be out of range by now
 			}
-		}
-		if err != nil {
-			continue // the index may be out of range by now
+			added = append(added, entry)
 		}
 
-		if table, err = f.readTable(); err != nil {
-			f.deleteEntries(entries)
+		if err == nil {
+			if table, err = f.readTable(); err != nil {
+				f.withdrawEntries(added)
+				return false
+			}
+			located = f.locate(table)
+			first := findEntry(table, entries[0].UniqueFilterID)
+			last := findEntry(table, entries[len(entries)-1].UniqueFilterID)
+			next := firstEntry(located[position:])
+			if first > lastEntry(located[:position]) && last >= first && (next < 0 || last < next) {
+				return true
+			}
+		}
+		if !f.withdrawEntries(added) {
 			return false
 		}
-		located = f.locate(table)
-		first := findEntry(table, entries[0].UniqueFilterID)
-		last := findEntry(table, entries[len(entries)-1].UniqueFilterID)
-		next := firstEntry(located[position:])
-		if first > lastEntry(located[:position]) && last >= first && (next < 0 || last < next) {
-			return true
+	}
+	return false
+}
+
+// withdrawEntries removes entries that were just added and reports whether none of them is left. Only the
+// entries that the driver has accepted may be given: the ID of a refused one may belong to another filter.
+func (f *StaticFilters) withdrawEntries(added []A.StaticFilter) bool {
+	success := true
+	for i := range added {
+		id := added[i].UniqueFilterID
+		if !isGeneratedID(id) {
+			// Another application may have used the ID that the caller has chosen in the meantime. It is
+			// better to leave an entry behind than to remove one of another application.
+			table, err := f.readTable()
+			if err != nil {
+				success = false
+				continue
+			}
+			count, same := 0, 0
+			for j := range table.StaticFilters {
+				if entry := &table.StaticFilters[j]; entry.ValidFields&A.FILTER_ID_VALID != 0 && entry.UniqueFilterID == id {
+					count++
+					if withoutStatistics(entry) == withoutStatistics(&added[i]) {
+						same++
+					}
+				}
+			}
+			if same == 0 {
+				continue // gone already
+			}
+			if count > 1 {
+				success = false
+				continue
+			}
+		}
+		if !f.deleteEntry(id) {
+			success = false
 		}
 	}
-	f.deleteEntries(entries)
-	return false
+	return success
+}
+
+// deleteEntry removes an entry by its ID and reports whether the driver does not have it any more.
+func (f *StaticFilters) deleteEntry(id uint64) bool {
+	if err := f.NdisApi.DeleteStaticFilterById(id); err == nil {
+		return true
+	}
+	// It may be gone already, for example because its process has exited.
+	table, err := f.readTable()
+	return err == nil && findEntry(table, id) < 0
 }
 
 // RemoveFilter removes a filter at the specified position in the filter list. It also succeeds if the
@@ -199,62 +250,65 @@ func (f *StaticFilters) RemoveFilter(position int) bool {
 // removeFromDriver removes all entries of a filter and reports whether none of them is left.
 func (f *StaticFilters) removeFromDriver(position int) bool {
 	ids := f.Filters[position].entryIDs
-	removed := len(ids) > 0
-	for _, id := range ids {
-		if err := f.NdisApi.DeleteStaticFilterById(id); err != nil {
-			removed = false
+	if len(ids) == 0 {
+		table, err := f.readTable()
+		return err == nil && len(f.locate(table)[position]) == 0
+	}
+	for i := len(ids) - 1; i >= 0; i-- {
+		if !f.deleteEntry(ids[i]) {
+			return false
 		}
 	}
-	if removed {
-		return true
-	}
-
-	// It may be gone already, for example because its process has exited.
-	table, err := f.readTable()
-	return err == nil && len(f.locate(table)[position]) == 0
+	return true
 }
 
-// RemoveFilterById removes the filter with the given UniqueFilterID. The filter does not have to be in the
-// list, for example if it was added before the application was restarted.
+// RemoveFilterById removes the filter with the given UniqueFilterID, including one of which only a part is
+// left. The filter does not have to be in the list, for example if it was added before the application was
+// restarted.
 func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
 	if uniqueFilterID == 0 {
 		return false
 	}
-	for i := range f.Filters {
-		if f.Filters[i].UniqueFilterID != uniqueFilterID {
-			continue
-		}
-		// LoadTable keeps the two entries apart if there is another one in between.
-		for j := range f.Filters {
-			if companion := f.Filters[j].StaticFilter; companion != nil && isIPv6Companion(&f.Filters[i], companion) {
-				if !f.RemoveFilter(j) {
-					return false
-				}
-				if j < i {
-					i--
-				}
-				break
-			}
-		}
-		return f.RemoveFilter(i)
-	}
-
 	table, err := f.readTable()
 	if err != nil {
 		return false
 	}
-	index := findEntry(table, uniqueFilterID)
-	if index < 0 {
-		return false
-	}
-	// The companion goes first, because it cannot be recognized without the other entry.
-	filter := fromStaticFilter(&table.StaticFilters[index])
-	if companion := findEntry(table, uniqueFilterID^companionIDFlag); companion >= 0 && isIPv6Companion(filter, &table.StaticFilters[companion]) {
-		if err := f.NdisApi.DeleteStaticFilterById(uniqueFilterID ^ companionIDFlag); err != nil {
-			return false
+
+	ids := []uint64{uniqueFilterID}
+	if id := uniqueFilterID | companionIDFlag; id != uniqueFilterID {
+		if index := findEntry(table, id); index >= 0 && isCompanionEntry(&table.StaticFilters[index]) {
+			ids = append(ids, id)
 		}
 	}
-	return f.NdisApi.DeleteStaticFilterById(uniqueFilterID) == nil
+
+	found := false
+	removed := make(map[uint64]bool)
+	for i := 0; i < len(f.Filters); {
+		filter := &f.Filters[i]
+		// The second entry is a filter of its own if the table was loaded without the first one next to it.
+		isCompanion := len(ids) > 1 && len(filter.entryIDs) == 1 && filter.entryIDs[0] == ids[1]
+		if filter.UniqueFilterID != uniqueFilterID && !isCompanion {
+			i++
+			continue
+		}
+		entryIDs := filter.entryIDs
+		if !f.RemoveFilter(i) {
+			return false
+		}
+		for _, id := range entryIDs {
+			removed[id] = true
+		}
+		found = true
+	}
+	for _, id := range ids {
+		if !removed[id] && findEntry(table, id) >= 0 {
+			if !f.deleteEntry(id) {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 // RemoveFiltersIf removes filters from the list based on a predicate. Filters that RemoveFilter fails to
@@ -313,6 +367,9 @@ func (f *StaticFilters) StoreTable() error {
 			if used[id] {
 				return fmt.Errorf("invalid filter %d: %v", i, errDuplicateID)
 			}
+			if id&companionIDFlag != 0 && filters[i].StaticFilter == nil {
+				return fmt.Errorf("invalid filter %d: %v", i, errReservedID)
+			}
 			used[id] = true
 		}
 	}
@@ -364,16 +421,26 @@ func (f *StaticFilters) LoadTable() (*A.StaticFilterTable, error) {
 	return table, nil
 }
 
-// readTable returns the current filter table of the driver. It may shrink while it is being read.
+// readTable returns the complete filter table of the driver. The table may change between the requests for its
+// size and for its contents, so there is some spare room. A table that fills all of it may be incomplete.
 func (f *StaticFilters) readTable() (*A.StaticFilterTable, error) {
-	tableSize, err := f.GetPacketFilterTableSize()
-	if err != nil {
-		return nil, err
+	for spare := uint32(16); spare <= 4096; spare *= 4 {
+		tableSize, err := f.GetPacketFilterTableSize()
+		if err != nil {
+			return nil, err
+		}
+		if tableSize == 0 {
+			return &A.StaticFilterTable{}, nil
+		}
+		table, err := f.GetPacketFilterTable(tableSize + spare)
+		if err != nil {
+			return nil, err
+		}
+		if table.TableSize < tableSize+spare {
+			return table, nil
+		}
 	}
-	if tableSize == 0 {
-		return &A.StaticFilterTable{}, nil
-	}
-	return f.GetPacketFilterTable(tableSize)
+	return nil, errors.New("the filter table keeps growing")
 }
 
 // locate returns the indexes of the entries of each filter in a table read from the driver.
@@ -412,6 +479,16 @@ func findEntry(table *A.StaticFilterTable, id uint64) int {
 	return -1
 }
 
+// containsEntry reports whether the table has an entry with the unique ID of one of the given entries.
+func containsEntry(table *A.StaticFilterTable, entries []A.StaticFilter) bool {
+	for i := range entries {
+		if findEntry(table, entries[i].UniqueFilterID) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // firstEntry returns the lowest of the located indexes or -1.
 func firstEntry(located [][]int) int {
 	first := -1
@@ -444,15 +521,11 @@ func withoutStatistics(entry *A.StaticFilter) A.StaticFilter {
 	return result
 }
 
-// deleteEntries reverts a partly added filter.
-func (f *StaticFilters) deleteEntries(entries []A.StaticFilter) {
-	for i := range entries {
-		_ = f.NdisApi.DeleteStaticFilterById(entries[i].UniqueFilterID)
-	}
-}
-
 // prepare returns a copy of a filter to be added to the list, and its driver entries.
 func (f *StaticFilters) prepare(filter *Filter) (Filter, []A.StaticFilter, error) {
+	if filter.UniqueFilterID&companionIDFlag != 0 {
+		return Filter{}, nil, errReservedID
+	}
 	used := make(map[uint64]bool)
 	for i := range f.Filters {
 		if id := f.Filters[i].UniqueFilterID; id != 0 && id == filter.UniqueFilterID {
@@ -475,11 +548,22 @@ func (f *StaticFilters) prepare(filter *Filter) (Filter, []A.StaticFilter, error
 	if err := assignIDs(&added, entries, used); err != nil {
 		return Filter{}, nil, err
 	}
+	if filter.UniqueFilterID != 0 {
+		// The filter may have been added by another application, or before this one was restarted.
+		table, err := f.readTable()
+		if err != nil {
+			return Filter{}, nil, err
+		}
+		if containsEntry(table, entries) {
+			return Filter{}, nil, errDuplicateID
+		}
+	}
 	return added, entries, nil
 }
 
 // Filters without a UniqueFilterID get a random one, which has this value in its upper half. The second
-// entry of a filter that applies to both IP versions has the ID of the first one with this bit inverted.
+// entry of a filter that applies to both IP versions has the ID of the first one and this bit, so that it can
+// always be found by the ID of the filter.
 const (
 	generatedIDPrefix = 0x4E444753 // "NDGS"
 	companionIDFlag   = 1 << 63
@@ -489,10 +573,20 @@ func isGeneratedID(id uint64) bool {
 	return id&^companionIDFlag>>32 == generatedIDPrefix
 }
 
+// isCompanionEntry reports whether an entry looks like the second one of a filter for both IP versions. Other
+// applications may use the same bit, but hardly for such an entry.
+func isCompanionEntry(entry *A.StaticFilter) bool {
+	if entry.ValidFields&A.FILTER_ID_VALID == 0 || entry.UniqueFilterID&companionIDFlag == 0 || entry.ValidFields&A.NETWORK_LAYER_VALID == 0 {
+		return false
+	}
+	ipv6 := entry.NetworkFilter.GetIPv6()
+	return ipv6 != nil && ipv6.ValidFields == A.IP_V6_FILTER_PROTOCOL
+}
+
 // isIPv6Companion reports whether an entry read from the driver is the second one of a filter that was read
 // from the driver as well.
 func isIPv6Companion(first *Filter, entry *A.StaticFilter) bool {
-	if first.StaticFilter == nil || len(first.entryIDs) != 1 || entry.ValidFields&A.FILTER_ID_VALID == 0 ||
+	if first.StaticFilter == nil || len(first.entryIDs) != 1 || !isCompanionEntry(entry) ||
 		entry.UniqueFilterID != first.entryIDs[0]^companionIDFlag {
 		return false
 	}
@@ -516,15 +610,16 @@ func isIPv6Companion(first *Filter, entry *A.StaticFilter) bool {
 // assignIDs gives each driver entry of a filter a unique ID that is not in used, keeping the ones it has.
 func assignIDs(filter *Filter, entries []A.StaticFilter, used map[uint64]bool) error {
 	isFree := func(id uint64) bool {
-		return !used[id] && (len(entries) == 1 || !used[id^companionIDFlag])
+		return !used[id] && !(len(entries) > 1 && (used[id|companionIDFlag] || id&companionIDFlag != 0))
 	}
 
 	id := filter.UniqueFilterID
 	if id != 0 {
-		if len(entries) > 1 && used[id^companionIDFlag] {
+		if len(entries) > 1 && (used[id|companionIDFlag] || id&companionIDFlag != 0) {
 			return errDuplicateID
 		}
-	} else if len(filter.entryIDs) > 0 && isGeneratedID(filter.entryIDs[0]) && isFree(filter.entryIDs[0]) {
+	} else if len(filter.entryIDs) > 0 && isFree(filter.entryIDs[0]) &&
+		(isGeneratedID(filter.entryIDs[0]) || filter.entryIDs[0]&companionIDFlag != 0) {
 		id = filter.entryIDs[0]
 	}
 	for id == 0 {
@@ -543,7 +638,7 @@ func assignIDs(filter *Filter, entries []A.StaticFilter, used map[uint64]bool) e
 		filter.entryIDs[i] = id
 		entries[i].ValidFields |= A.FILTER_ID_VALID
 		entries[i].UniqueFilterID = id
-		id ^= companionIDFlag
+		id |= companionIDFlag
 	}
 	return nil
 }
@@ -557,6 +652,7 @@ var (
 	errInvalidAddress   = errors.New("invalid address or mask")
 	errMixedVersions    = errors.New("source and destination addresses are of different IP versions")
 	errDuplicateID      = errors.New("unique filter ID is already in use")
+	errReservedID       = errors.New("unique filter ID must not have the highest bit set")
 	errUnsupportedLayer = errors.New("conditions loaded from the driver cannot be changed this way")
 )
 
@@ -918,7 +1014,7 @@ func fromStaticFilter(staticFilter *A.StaticFilter) *Filter {
 	}
 	if staticFilter.ValidFields&A.FILTER_ID_VALID != 0 {
 		filter.entryIDs = []uint64{staticFilter.UniqueFilterID}
-		if !isGeneratedID(staticFilter.UniqueFilterID) {
+		if !isGeneratedID(staticFilter.UniqueFilterID) && !isCompanionEntry(staticFilter) {
 			filter.UniqueFilterID = staticFilter.UniqueFilterID
 		}
 	}
