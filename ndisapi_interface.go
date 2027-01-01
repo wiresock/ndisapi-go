@@ -14,7 +14,7 @@ type NdisApiInterface interface {
 	IsDriverLoaded() bool
 	Close()
 	GetVersion() (uint32, error)
-	GetIntermediateBufferPoolSize(size uint32) error
+	GetIntermediateBufferPoolSize() (uint32, error)
 	NdisApiAdapter
 	NdisApiFastIO
 	NdisApiIO
@@ -59,7 +59,7 @@ type NdisApiStaticFilters interface {
 	AddStaticFilterFront(filter *StaticFilter) error
 	AddStaticFilterBack(filter *StaticFilter) error
 	InsertStaticFilter(filter *StaticFilter, position uint32) error
-	RemoveStaticFilter(filterID uint32) error
+	RemoveStaticFilter(index uint32) error
 	ResetPacketFilterTable() error
 	GetPacketFilterTableSize() (uint32, error)
 	GetPacketFilterTable(uint32) (*StaticFilterTable, error)

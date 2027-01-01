@@ -9,7 +9,7 @@ import (
 	unsafe "unsafe"
 
 	gomock "github.com/golang/mock/gomock"
-	ndisapi "github.com/wiresock/ndisapi-go/v2"
+	ndisapi_go "github.com/wiresock/ndisapi-go/v2"
 	windows "golang.org/x/sys/windows"
 )
 
@@ -37,7 +37,7 @@ func (m *MockNdisApiInterface) EXPECT() *MockNdisApiInterfaceMockRecorder {
 }
 
 // AddSecondaryFastIo mocks base method.
-func (m *MockNdisApiInterface) AddSecondaryFastIo(fastIo *ndisapi.InitializeFastIOSection, size uint32) bool {
+func (m *MockNdisApiInterface) AddSecondaryFastIo(fastIo *ndisapi_go.InitializeFastIOSection, size uint32) bool {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "AddSecondaryFastIo", fastIo, size)
 	ret0, _ := ret[0].(bool)
@@ -51,7 +51,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) AddSecondaryFastIo(fastIo, size inte
 }
 
 // AddStaticFilterBack mocks base method.
-func (m *MockNdisApiInterface) AddStaticFilterBack(filter *ndisapi.StaticFilter) error {
+func (m *MockNdisApiInterface) AddStaticFilterBack(filter *ndisapi_go.StaticFilter) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "AddStaticFilterBack", filter)
 	ret0, _ := ret[0].(error)
@@ -65,7 +65,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) AddStaticFilterBack(filter interface
 }
 
 // AddStaticFilterFront mocks base method.
-func (m *MockNdisApiInterface) AddStaticFilterFront(filter *ndisapi.StaticFilter) error {
+func (m *MockNdisApiInterface) AddStaticFilterFront(filter *ndisapi_go.StaticFilter) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "AddStaticFilterFront", filter)
 	ret0, _ := ret[0].(error)
@@ -175,7 +175,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) EnablePacketFragmentCache() *gomock.
 }
 
 // FlushAdapterPacketQueue mocks base method.
-func (m *MockNdisApiInterface) FlushAdapterPacketQueue(adapter ndisapi.Handle) error {
+func (m *MockNdisApiInterface) FlushAdapterPacketQueue(adapter ndisapi_go.Handle) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "FlushAdapterPacketQueue", adapter)
 	ret0, _ := ret[0].(error)
@@ -189,7 +189,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) FlushAdapterPacketQueue(adapter inte
 }
 
 // GetAdapterMode mocks base method.
-func (m *MockNdisApiInterface) GetAdapterMode(currentMode *ndisapi.AdapterMode) error {
+func (m *MockNdisApiInterface) GetAdapterMode(currentMode *ndisapi_go.AdapterMode) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetAdapterMode", currentMode)
 	ret0, _ := ret[0].(error)
@@ -203,7 +203,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) GetAdapterMode(currentMode interface
 }
 
 // GetAdapterPacketQueueSize mocks base method.
-func (m *MockNdisApiInterface) GetAdapterPacketQueueSize(adapter ndisapi.Handle, size *uint32) error {
+func (m *MockNdisApiInterface) GetAdapterPacketQueueSize(adapter ndisapi_go.Handle, size *uint32) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetAdapterPacketQueueSize", adapter, size)
 	ret0, _ := ret[0].(error)
@@ -217,39 +217,40 @@ func (mr *MockNdisApiInterfaceMockRecorder) GetAdapterPacketQueueSize(adapter, s
 }
 
 // GetIntermediateBufferPoolSize mocks base method.
-func (m *MockNdisApiInterface) GetIntermediateBufferPoolSize(size uint32) error {
+func (m *MockNdisApiInterface) GetIntermediateBufferPoolSize() (uint32, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetIntermediateBufferPoolSize", size)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret := m.ctrl.Call(m, "GetIntermediateBufferPoolSize")
+	ret0, _ := ret[0].(uint32)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // GetIntermediateBufferPoolSize indicates an expected call of GetIntermediateBufferPoolSize.
-func (mr *MockNdisApiInterfaceMockRecorder) GetIntermediateBufferPoolSize(size interface{}) *gomock.Call {
+func (mr *MockNdisApiInterfaceMockRecorder) GetIntermediateBufferPoolSize() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetIntermediateBufferPoolSize", reflect.TypeOf((*MockNdisApiInterface)(nil).GetIntermediateBufferPoolSize), size)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetIntermediateBufferPoolSize", reflect.TypeOf((*MockNdisApiInterface)(nil).GetIntermediateBufferPoolSize))
 }
 
 // GetPacketFilterTable mocks base method.
-func (m *MockNdisApiInterface) GetPacketFilterTable() (*ndisapi.StaticFilterTable, error) {
+func (m *MockNdisApiInterface) GetPacketFilterTable(arg0 uint32) (*ndisapi_go.StaticFilterTable, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetPacketFilterTable")
-	ret0, _ := ret[0].(*ndisapi.StaticFilterTable)
+	ret := m.ctrl.Call(m, "GetPacketFilterTable", arg0)
+	ret0, _ := ret[0].(*ndisapi_go.StaticFilterTable)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // GetPacketFilterTable indicates an expected call of GetPacketFilterTable.
-func (mr *MockNdisApiInterfaceMockRecorder) GetPacketFilterTable() *gomock.Call {
+func (mr *MockNdisApiInterfaceMockRecorder) GetPacketFilterTable(arg0 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPacketFilterTable", reflect.TypeOf((*MockNdisApiInterface)(nil).GetPacketFilterTable))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPacketFilterTable", reflect.TypeOf((*MockNdisApiInterface)(nil).GetPacketFilterTable), arg0)
 }
 
 // GetPacketFilterTableResetStats mocks base method.
-func (m *MockNdisApiInterface) GetPacketFilterTableResetStats() (*ndisapi.StaticFilterTable, error) {
+func (m *MockNdisApiInterface) GetPacketFilterTableResetStats() (*ndisapi_go.StaticFilterTable, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetPacketFilterTableResetStats")
-	ret0, _ := ret[0].(*ndisapi.StaticFilterTable)
+	ret0, _ := ret[0].(*ndisapi_go.StaticFilterTable)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -261,10 +262,10 @@ func (mr *MockNdisApiInterfaceMockRecorder) GetPacketFilterTableResetStats() *go
 }
 
 // GetPacketFilterTableSize mocks base method.
-func (m *MockNdisApiInterface) GetPacketFilterTableSize() (*uint32, error) {
+func (m *MockNdisApiInterface) GetPacketFilterTableSize() (uint32, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetPacketFilterTableSize")
-	ret0, _ := ret[0].(*uint32)
+	ret0, _ := ret[0].(uint32)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -276,10 +277,10 @@ func (mr *MockNdisApiInterfaceMockRecorder) GetPacketFilterTableSize() *gomock.C
 }
 
 // GetTcpipBoundAdaptersInfo mocks base method.
-func (m *MockNdisApiInterface) GetTcpipBoundAdaptersInfo() (*ndisapi.TcpAdapterList, error) {
+func (m *MockNdisApiInterface) GetTcpipBoundAdaptersInfo() (*ndisapi_go.TcpAdapterList, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetTcpipBoundAdaptersInfo")
-	ret0, _ := ret[0].(*ndisapi.TcpAdapterList)
+	ret0, _ := ret[0].(*ndisapi_go.TcpAdapterList)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -306,7 +307,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) GetVersion() *gomock.Call {
 }
 
 // InitializeFastIo mocks base method.
-func (m *MockNdisApiInterface) InitializeFastIo(pFastIo *ndisapi.InitializeFastIOSection, dwSize uint32) bool {
+func (m *MockNdisApiInterface) InitializeFastIo(pFastIo *ndisapi_go.InitializeFastIOSection, dwSize uint32) bool {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "InitializeFastIo", pFastIo, dwSize)
 	ret0, _ := ret[0].(bool)
@@ -320,7 +321,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) InitializeFastIo(pFastIo, dwSize int
 }
 
 // InsertStaticFilter mocks base method.
-func (m *MockNdisApiInterface) InsertStaticFilter(filter *ndisapi.StaticFilter, position uint32) error {
+func (m *MockNdisApiInterface) InsertStaticFilter(filter *ndisapi_go.StaticFilter, position uint32) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "InsertStaticFilter", filter, position)
 	ret0, _ := ret[0].(error)
@@ -418,7 +419,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) IsWindows10OrGreater() *gomock.Call 
 }
 
 // ReadPacket mocks base method.
-func (m *MockNdisApiInterface) ReadPacket(packet *ndisapi.EtherRequest) bool {
+func (m *MockNdisApiInterface) ReadPacket(packet *ndisapi_go.EtherRequest) bool {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ReadPacket", packet)
 	ret0, _ := ret[0].(bool)
@@ -432,7 +433,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) ReadPacket(packet interface{}) *gomo
 }
 
 // ReadPackets mocks base method.
-func (m *MockNdisApiInterface) ReadPackets(packet *ndisapi.EtherMultiRequest) bool {
+func (m *MockNdisApiInterface) ReadPackets(packet *ndisapi_go.EtherMultiRequest) bool {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ReadPackets", packet)
 	ret0, _ := ret[0].(bool)
@@ -446,31 +447,31 @@ func (mr *MockNdisApiInterfaceMockRecorder) ReadPackets(packet interface{}) *gom
 }
 
 // ReadPacketsUnsorted mocks base method.
-func (m *MockNdisApiInterface) ReadPacketsUnsorted(packets []*ndisapi.IntermediateBuffer, dwPacketsNum uint32, pdwPacketsSuccess *uint32) bool {
+func (m *MockNdisApiInterface) ReadPacketsUnsorted(packets []*ndisapi_go.IntermediateBuffer, packetsNum uint32, packetsSuccess *uint32) bool {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ReadPacketsUnsorted", packets, dwPacketsNum, pdwPacketsSuccess)
+	ret := m.ctrl.Call(m, "ReadPacketsUnsorted", packets, packetsNum, packetsSuccess)
 	ret0, _ := ret[0].(bool)
 	return ret0
 }
 
 // ReadPacketsUnsorted indicates an expected call of ReadPacketsUnsorted.
-func (mr *MockNdisApiInterfaceMockRecorder) ReadPacketsUnsorted(packets, dwPacketsNum, pdwPacketsSuccess interface{}) *gomock.Call {
+func (mr *MockNdisApiInterfaceMockRecorder) ReadPacketsUnsorted(packets, packetsNum, packetsSuccess interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadPacketsUnsorted", reflect.TypeOf((*MockNdisApiInterface)(nil).ReadPacketsUnsorted), packets, dwPacketsNum, pdwPacketsSuccess)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadPacketsUnsorted", reflect.TypeOf((*MockNdisApiInterface)(nil).ReadPacketsUnsorted), packets, packetsNum, packetsSuccess)
 }
 
 // RemoveStaticFilter mocks base method.
-func (m *MockNdisApiInterface) RemoveStaticFilter(filterID uint32) error {
+func (m *MockNdisApiInterface) RemoveStaticFilter(index uint32) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RemoveStaticFilter", filterID)
+	ret := m.ctrl.Call(m, "RemoveStaticFilter", index)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // RemoveStaticFilter indicates an expected call of RemoveStaticFilter.
-func (mr *MockNdisApiInterfaceMockRecorder) RemoveStaticFilter(filterID interface{}) *gomock.Call {
+func (mr *MockNdisApiInterfaceMockRecorder) RemoveStaticFilter(index interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveStaticFilter", reflect.TypeOf((*MockNdisApiInterface)(nil).RemoveStaticFilter), filterID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveStaticFilter", reflect.TypeOf((*MockNdisApiInterface)(nil).RemoveStaticFilter), index)
 }
 
 // ResetPacketFilterTable mocks base method.
@@ -488,7 +489,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) ResetPacketFilterTable() *gomock.Cal
 }
 
 // SendPacketToAdapter mocks base method.
-func (m *MockNdisApiInterface) SendPacketToAdapter(packet *ndisapi.EtherRequest) error {
+func (m *MockNdisApiInterface) SendPacketToAdapter(packet *ndisapi_go.EtherRequest) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "SendPacketToAdapter", packet)
 	ret0, _ := ret[0].(error)
@@ -502,7 +503,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) SendPacketToAdapter(packet interface
 }
 
 // SendPacketToMstcp mocks base method.
-func (m *MockNdisApiInterface) SendPacketToMstcp(packet *ndisapi.EtherRequest) error {
+func (m *MockNdisApiInterface) SendPacketToMstcp(packet *ndisapi_go.EtherRequest) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "SendPacketToMstcp", packet)
 	ret0, _ := ret[0].(error)
@@ -516,7 +517,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) SendPacketToMstcp(packet interface{}
 }
 
 // SendPacketsToAdapter mocks base method.
-func (m *MockNdisApiInterface) SendPacketsToAdapter(packet *ndisapi.EtherMultiRequest) error {
+func (m *MockNdisApiInterface) SendPacketsToAdapter(packet *ndisapi_go.EtherMultiRequest) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "SendPacketsToAdapter", packet)
 	ret0, _ := ret[0].(error)
@@ -530,21 +531,21 @@ func (mr *MockNdisApiInterfaceMockRecorder) SendPacketsToAdapter(packet interfac
 }
 
 // SendPacketsToAdaptersUnsorted mocks base method.
-func (m *MockNdisApiInterface) SendPacketsToAdaptersUnsorted(packets []*ndisapi.IntermediateBuffer, dwPacketsNum uint32, pdwPacketSuccess *uint32) bool {
+func (m *MockNdisApiInterface) SendPacketsToAdaptersUnsorted(packets []*ndisapi_go.IntermediateBuffer, packetsNum uint32, packetSuccess *uint32) bool {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SendPacketsToAdaptersUnsorted", packets, dwPacketsNum, pdwPacketSuccess)
+	ret := m.ctrl.Call(m, "SendPacketsToAdaptersUnsorted", packets, packetsNum, packetSuccess)
 	ret0, _ := ret[0].(bool)
 	return ret0
 }
 
 // SendPacketsToAdaptersUnsorted indicates an expected call of SendPacketsToAdaptersUnsorted.
-func (mr *MockNdisApiInterfaceMockRecorder) SendPacketsToAdaptersUnsorted(packets, dwPacketsNum, pdwPacketSuccess interface{}) *gomock.Call {
+func (mr *MockNdisApiInterfaceMockRecorder) SendPacketsToAdaptersUnsorted(packets, packetsNum, packetSuccess interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketsToAdaptersUnsorted", reflect.TypeOf((*MockNdisApiInterface)(nil).SendPacketsToAdaptersUnsorted), packets, dwPacketsNum, pdwPacketSuccess)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketsToAdaptersUnsorted", reflect.TypeOf((*MockNdisApiInterface)(nil).SendPacketsToAdaptersUnsorted), packets, packetsNum, packetSuccess)
 }
 
 // SendPacketsToMstcp mocks base method.
-func (m *MockNdisApiInterface) SendPacketsToMstcp(packet *ndisapi.EtherMultiRequest) error {
+func (m *MockNdisApiInterface) SendPacketsToMstcp(packet *ndisapi_go.EtherMultiRequest) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "SendPacketsToMstcp", packet)
 	ret0, _ := ret[0].(error)
@@ -558,21 +559,35 @@ func (mr *MockNdisApiInterfaceMockRecorder) SendPacketsToMstcp(packet interface{
 }
 
 // SendPacketsToMstcpUnsorted mocks base method.
-func (m *MockNdisApiInterface) SendPacketsToMstcpUnsorted(packets []*ndisapi.IntermediateBuffer, dwPacketsNum uint32, pdwPacketSuccess *uint32) bool {
+func (m *MockNdisApiInterface) SendPacketsToMstcpUnsorted(packets []*ndisapi_go.IntermediateBuffer, packetsNum uint32, packetSuccess *uint32) bool {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SendPacketsToMstcpUnsorted", packets, dwPacketsNum, pdwPacketSuccess)
+	ret := m.ctrl.Call(m, "SendPacketsToMstcpUnsorted", packets, packetsNum, packetSuccess)
 	ret0, _ := ret[0].(bool)
 	return ret0
 }
 
 // SendPacketsToMstcpUnsorted indicates an expected call of SendPacketsToMstcpUnsorted.
-func (mr *MockNdisApiInterfaceMockRecorder) SendPacketsToMstcpUnsorted(packets, dwPacketsNum, pdwPacketSuccess interface{}) *gomock.Call {
+func (mr *MockNdisApiInterfaceMockRecorder) SendPacketsToMstcpUnsorted(packets, packetsNum, packetSuccess interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketsToMstcpUnsorted", reflect.TypeOf((*MockNdisApiInterface)(nil).SendPacketsToMstcpUnsorted), packets, dwPacketsNum, pdwPacketSuccess)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketsToMstcpUnsorted", reflect.TypeOf((*MockNdisApiInterface)(nil).SendPacketsToMstcpUnsorted), packets, packetsNum, packetSuccess)
+}
+
+// SetAdapterListChangeEvent mocks base method.
+func (m *MockNdisApiInterface) SetAdapterListChangeEvent(win32Event windows.Handle) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetAdapterListChangeEvent", win32Event)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetAdapterListChangeEvent indicates an expected call of SetAdapterListChangeEvent.
+func (mr *MockNdisApiInterfaceMockRecorder) SetAdapterListChangeEvent(win32Event interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetAdapterListChangeEvent", reflect.TypeOf((*MockNdisApiInterface)(nil).SetAdapterListChangeEvent), win32Event)
 }
 
 // SetAdapterMode mocks base method.
-func (m *MockNdisApiInterface) SetAdapterMode(currentMode *ndisapi.AdapterMode) error {
+func (m *MockNdisApiInterface) SetAdapterMode(currentMode *ndisapi_go.AdapterMode) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "SetAdapterMode", currentMode)
 	ret0, _ := ret[0].(error)
@@ -586,7 +601,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) SetAdapterMode(currentMode interface
 }
 
 // SetPacketEvent mocks base method.
-func (m *MockNdisApiInterface) SetPacketEvent(adapter ndisapi.Handle, win32Event windows.Handle) error {
+func (m *MockNdisApiInterface) SetPacketEvent(adapter ndisapi_go.Handle, win32Event windows.Handle) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "SetPacketEvent", adapter, win32Event)
 	ret0, _ := ret[0].(error)
@@ -614,7 +629,7 @@ func (mr *MockNdisApiInterfaceMockRecorder) SetPacketFilterCacheState(state inte
 }
 
 // SetPacketFilterTable mocks base method.
-func (m *MockNdisApiInterface) SetPacketFilterTable(packet *ndisapi.StaticFilterTable) error {
+func (m *MockNdisApiInterface) SetPacketFilterTable(packet *ndisapi_go.StaticFilterTable) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "SetPacketFilterTable", packet)
 	ret0, _ := ret[0].(error)
@@ -639,4 +654,576 @@ func (m *MockNdisApiInterface) SetPacketFragmentCacheState(state bool) error {
 func (mr *MockNdisApiInterfaceMockRecorder) SetPacketFragmentCacheState(state interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPacketFragmentCacheState", reflect.TypeOf((*MockNdisApiInterface)(nil).SetPacketFragmentCacheState), state)
+}
+
+// MockNdisApiAdapter is a mock of NdisApiAdapter interface.
+type MockNdisApiAdapter struct {
+	ctrl     *gomock.Controller
+	recorder *MockNdisApiAdapterMockRecorder
+}
+
+// MockNdisApiAdapterMockRecorder is the mock recorder for MockNdisApiAdapter.
+type MockNdisApiAdapterMockRecorder struct {
+	mock *MockNdisApiAdapter
+}
+
+// NewMockNdisApiAdapter creates a new mock instance.
+func NewMockNdisApiAdapter(ctrl *gomock.Controller) *MockNdisApiAdapter {
+	mock := &MockNdisApiAdapter{ctrl: ctrl}
+	mock.recorder = &MockNdisApiAdapterMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockNdisApiAdapter) EXPECT() *MockNdisApiAdapterMockRecorder {
+	return m.recorder
+}
+
+// ConvertWindows2000AdapterName mocks base method.
+func (m *MockNdisApiAdapter) ConvertWindows2000AdapterName(adapterName string) string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ConvertWindows2000AdapterName", adapterName)
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// ConvertWindows2000AdapterName indicates an expected call of ConvertWindows2000AdapterName.
+func (mr *MockNdisApiAdapterMockRecorder) ConvertWindows2000AdapterName(adapterName interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ConvertWindows2000AdapterName", reflect.TypeOf((*MockNdisApiAdapter)(nil).ConvertWindows2000AdapterName), adapterName)
+}
+
+// FlushAdapterPacketQueue mocks base method.
+func (m *MockNdisApiAdapter) FlushAdapterPacketQueue(adapter ndisapi_go.Handle) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FlushAdapterPacketQueue", adapter)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// FlushAdapterPacketQueue indicates an expected call of FlushAdapterPacketQueue.
+func (mr *MockNdisApiAdapterMockRecorder) FlushAdapterPacketQueue(adapter interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FlushAdapterPacketQueue", reflect.TypeOf((*MockNdisApiAdapter)(nil).FlushAdapterPacketQueue), adapter)
+}
+
+// GetAdapterMode mocks base method.
+func (m *MockNdisApiAdapter) GetAdapterMode(currentMode *ndisapi_go.AdapterMode) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAdapterMode", currentMode)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// GetAdapterMode indicates an expected call of GetAdapterMode.
+func (mr *MockNdisApiAdapterMockRecorder) GetAdapterMode(currentMode interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAdapterMode", reflect.TypeOf((*MockNdisApiAdapter)(nil).GetAdapterMode), currentMode)
+}
+
+// GetAdapterPacketQueueSize mocks base method.
+func (m *MockNdisApiAdapter) GetAdapterPacketQueueSize(adapter ndisapi_go.Handle, size *uint32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAdapterPacketQueueSize", adapter, size)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// GetAdapterPacketQueueSize indicates an expected call of GetAdapterPacketQueueSize.
+func (mr *MockNdisApiAdapterMockRecorder) GetAdapterPacketQueueSize(adapter, size interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAdapterPacketQueueSize", reflect.TypeOf((*MockNdisApiAdapter)(nil).GetAdapterPacketQueueSize), adapter, size)
+}
+
+// GetTcpipBoundAdaptersInfo mocks base method.
+func (m *MockNdisApiAdapter) GetTcpipBoundAdaptersInfo() (*ndisapi_go.TcpAdapterList, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetTcpipBoundAdaptersInfo")
+	ret0, _ := ret[0].(*ndisapi_go.TcpAdapterList)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetTcpipBoundAdaptersInfo indicates an expected call of GetTcpipBoundAdaptersInfo.
+func (mr *MockNdisApiAdapterMockRecorder) GetTcpipBoundAdaptersInfo() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTcpipBoundAdaptersInfo", reflect.TypeOf((*MockNdisApiAdapter)(nil).GetTcpipBoundAdaptersInfo))
+}
+
+// SetAdapterListChangeEvent mocks base method.
+func (m *MockNdisApiAdapter) SetAdapterListChangeEvent(win32Event windows.Handle) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetAdapterListChangeEvent", win32Event)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetAdapterListChangeEvent indicates an expected call of SetAdapterListChangeEvent.
+func (mr *MockNdisApiAdapterMockRecorder) SetAdapterListChangeEvent(win32Event interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetAdapterListChangeEvent", reflect.TypeOf((*MockNdisApiAdapter)(nil).SetAdapterListChangeEvent), win32Event)
+}
+
+// SetAdapterMode mocks base method.
+func (m *MockNdisApiAdapter) SetAdapterMode(currentMode *ndisapi_go.AdapterMode) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetAdapterMode", currentMode)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetAdapterMode indicates an expected call of SetAdapterMode.
+func (mr *MockNdisApiAdapterMockRecorder) SetAdapterMode(currentMode interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetAdapterMode", reflect.TypeOf((*MockNdisApiAdapter)(nil).SetAdapterMode), currentMode)
+}
+
+// SetPacketEvent mocks base method.
+func (m *MockNdisApiAdapter) SetPacketEvent(adapter ndisapi_go.Handle, win32Event windows.Handle) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPacketEvent", adapter, win32Event)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPacketEvent indicates an expected call of SetPacketEvent.
+func (mr *MockNdisApiAdapterMockRecorder) SetPacketEvent(adapter, win32Event interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPacketEvent", reflect.TypeOf((*MockNdisApiAdapter)(nil).SetPacketEvent), adapter, win32Event)
+}
+
+// MockNdisApiFastIO is a mock of NdisApiFastIO interface.
+type MockNdisApiFastIO struct {
+	ctrl     *gomock.Controller
+	recorder *MockNdisApiFastIOMockRecorder
+}
+
+// MockNdisApiFastIOMockRecorder is the mock recorder for MockNdisApiFastIO.
+type MockNdisApiFastIOMockRecorder struct {
+	mock *MockNdisApiFastIO
+}
+
+// NewMockNdisApiFastIO creates a new mock instance.
+func NewMockNdisApiFastIO(ctrl *gomock.Controller) *MockNdisApiFastIO {
+	mock := &MockNdisApiFastIO{ctrl: ctrl}
+	mock.recorder = &MockNdisApiFastIOMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockNdisApiFastIO) EXPECT() *MockNdisApiFastIOMockRecorder {
+	return m.recorder
+}
+
+// AddSecondaryFastIo mocks base method.
+func (m *MockNdisApiFastIO) AddSecondaryFastIo(fastIo *ndisapi_go.InitializeFastIOSection, size uint32) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddSecondaryFastIo", fastIo, size)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// AddSecondaryFastIo indicates an expected call of AddSecondaryFastIo.
+func (mr *MockNdisApiFastIOMockRecorder) AddSecondaryFastIo(fastIo, size interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddSecondaryFastIo", reflect.TypeOf((*MockNdisApiFastIO)(nil).AddSecondaryFastIo), fastIo, size)
+}
+
+// InitializeFastIo mocks base method.
+func (m *MockNdisApiFastIO) InitializeFastIo(pFastIo *ndisapi_go.InitializeFastIOSection, dwSize uint32) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "InitializeFastIo", pFastIo, dwSize)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// InitializeFastIo indicates an expected call of InitializeFastIo.
+func (mr *MockNdisApiFastIOMockRecorder) InitializeFastIo(pFastIo, dwSize interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InitializeFastIo", reflect.TypeOf((*MockNdisApiFastIO)(nil).InitializeFastIo), pFastIo, dwSize)
+}
+
+// ReadPacketsUnsorted mocks base method.
+func (m *MockNdisApiFastIO) ReadPacketsUnsorted(packets []*ndisapi_go.IntermediateBuffer, packetsNum uint32, packetsSuccess *uint32) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReadPacketsUnsorted", packets, packetsNum, packetsSuccess)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// ReadPacketsUnsorted indicates an expected call of ReadPacketsUnsorted.
+func (mr *MockNdisApiFastIOMockRecorder) ReadPacketsUnsorted(packets, packetsNum, packetsSuccess interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadPacketsUnsorted", reflect.TypeOf((*MockNdisApiFastIO)(nil).ReadPacketsUnsorted), packets, packetsNum, packetsSuccess)
+}
+
+// SendPacketsToAdaptersUnsorted mocks base method.
+func (m *MockNdisApiFastIO) SendPacketsToAdaptersUnsorted(packets []*ndisapi_go.IntermediateBuffer, packetsNum uint32, packetSuccess *uint32) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SendPacketsToAdaptersUnsorted", packets, packetsNum, packetSuccess)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// SendPacketsToAdaptersUnsorted indicates an expected call of SendPacketsToAdaptersUnsorted.
+func (mr *MockNdisApiFastIOMockRecorder) SendPacketsToAdaptersUnsorted(packets, packetsNum, packetSuccess interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketsToAdaptersUnsorted", reflect.TypeOf((*MockNdisApiFastIO)(nil).SendPacketsToAdaptersUnsorted), packets, packetsNum, packetSuccess)
+}
+
+// SendPacketsToMstcpUnsorted mocks base method.
+func (m *MockNdisApiFastIO) SendPacketsToMstcpUnsorted(packets []*ndisapi_go.IntermediateBuffer, packetsNum uint32, packetSuccess *uint32) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SendPacketsToMstcpUnsorted", packets, packetsNum, packetSuccess)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// SendPacketsToMstcpUnsorted indicates an expected call of SendPacketsToMstcpUnsorted.
+func (mr *MockNdisApiFastIOMockRecorder) SendPacketsToMstcpUnsorted(packets, packetsNum, packetSuccess interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketsToMstcpUnsorted", reflect.TypeOf((*MockNdisApiFastIO)(nil).SendPacketsToMstcpUnsorted), packets, packetsNum, packetSuccess)
+}
+
+// MockNdisApiIO is a mock of NdisApiIO interface.
+type MockNdisApiIO struct {
+	ctrl     *gomock.Controller
+	recorder *MockNdisApiIOMockRecorder
+}
+
+// MockNdisApiIOMockRecorder is the mock recorder for MockNdisApiIO.
+type MockNdisApiIOMockRecorder struct {
+	mock *MockNdisApiIO
+}
+
+// NewMockNdisApiIO creates a new mock instance.
+func NewMockNdisApiIO(ctrl *gomock.Controller) *MockNdisApiIO {
+	mock := &MockNdisApiIO{ctrl: ctrl}
+	mock.recorder = &MockNdisApiIOMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockNdisApiIO) EXPECT() *MockNdisApiIOMockRecorder {
+	return m.recorder
+}
+
+// ReadPacket mocks base method.
+func (m *MockNdisApiIO) ReadPacket(packet *ndisapi_go.EtherRequest) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReadPacket", packet)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// ReadPacket indicates an expected call of ReadPacket.
+func (mr *MockNdisApiIOMockRecorder) ReadPacket(packet interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadPacket", reflect.TypeOf((*MockNdisApiIO)(nil).ReadPacket), packet)
+}
+
+// ReadPackets mocks base method.
+func (m *MockNdisApiIO) ReadPackets(packet *ndisapi_go.EtherMultiRequest) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReadPackets", packet)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// ReadPackets indicates an expected call of ReadPackets.
+func (mr *MockNdisApiIOMockRecorder) ReadPackets(packet interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadPackets", reflect.TypeOf((*MockNdisApiIO)(nil).ReadPackets), packet)
+}
+
+// SendPacketToAdapter mocks base method.
+func (m *MockNdisApiIO) SendPacketToAdapter(packet *ndisapi_go.EtherRequest) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SendPacketToAdapter", packet)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SendPacketToAdapter indicates an expected call of SendPacketToAdapter.
+func (mr *MockNdisApiIOMockRecorder) SendPacketToAdapter(packet interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketToAdapter", reflect.TypeOf((*MockNdisApiIO)(nil).SendPacketToAdapter), packet)
+}
+
+// SendPacketToMstcp mocks base method.
+func (m *MockNdisApiIO) SendPacketToMstcp(packet *ndisapi_go.EtherRequest) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SendPacketToMstcp", packet)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SendPacketToMstcp indicates an expected call of SendPacketToMstcp.
+func (mr *MockNdisApiIOMockRecorder) SendPacketToMstcp(packet interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketToMstcp", reflect.TypeOf((*MockNdisApiIO)(nil).SendPacketToMstcp), packet)
+}
+
+// SendPacketsToAdapter mocks base method.
+func (m *MockNdisApiIO) SendPacketsToAdapter(packet *ndisapi_go.EtherMultiRequest) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SendPacketsToAdapter", packet)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SendPacketsToAdapter indicates an expected call of SendPacketsToAdapter.
+func (mr *MockNdisApiIOMockRecorder) SendPacketsToAdapter(packet interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketsToAdapter", reflect.TypeOf((*MockNdisApiIO)(nil).SendPacketsToAdapter), packet)
+}
+
+// SendPacketsToMstcp mocks base method.
+func (m *MockNdisApiIO) SendPacketsToMstcp(packet *ndisapi_go.EtherMultiRequest) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SendPacketsToMstcp", packet)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SendPacketsToMstcp indicates an expected call of SendPacketsToMstcp.
+func (mr *MockNdisApiIOMockRecorder) SendPacketsToMstcp(packet interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendPacketsToMstcp", reflect.TypeOf((*MockNdisApiIO)(nil).SendPacketsToMstcp), packet)
+}
+
+// MockNdisApiStaticFilters is a mock of NdisApiStaticFilters interface.
+type MockNdisApiStaticFilters struct {
+	ctrl     *gomock.Controller
+	recorder *MockNdisApiStaticFiltersMockRecorder
+}
+
+// MockNdisApiStaticFiltersMockRecorder is the mock recorder for MockNdisApiStaticFilters.
+type MockNdisApiStaticFiltersMockRecorder struct {
+	mock *MockNdisApiStaticFilters
+}
+
+// NewMockNdisApiStaticFilters creates a new mock instance.
+func NewMockNdisApiStaticFilters(ctrl *gomock.Controller) *MockNdisApiStaticFilters {
+	mock := &MockNdisApiStaticFilters{ctrl: ctrl}
+	mock.recorder = &MockNdisApiStaticFiltersMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockNdisApiStaticFilters) EXPECT() *MockNdisApiStaticFiltersMockRecorder {
+	return m.recorder
+}
+
+// AddStaticFilterBack mocks base method.
+func (m *MockNdisApiStaticFilters) AddStaticFilterBack(filter *ndisapi_go.StaticFilter) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddStaticFilterBack", filter)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AddStaticFilterBack indicates an expected call of AddStaticFilterBack.
+func (mr *MockNdisApiStaticFiltersMockRecorder) AddStaticFilterBack(filter interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddStaticFilterBack", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).AddStaticFilterBack), filter)
+}
+
+// AddStaticFilterFront mocks base method.
+func (m *MockNdisApiStaticFilters) AddStaticFilterFront(filter *ndisapi_go.StaticFilter) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddStaticFilterFront", filter)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AddStaticFilterFront indicates an expected call of AddStaticFilterFront.
+func (mr *MockNdisApiStaticFiltersMockRecorder) AddStaticFilterFront(filter interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddStaticFilterFront", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).AddStaticFilterFront), filter)
+}
+
+// DisablePacketFilterCache mocks base method.
+func (m *MockNdisApiStaticFilters) DisablePacketFilterCache() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DisablePacketFilterCache")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DisablePacketFilterCache indicates an expected call of DisablePacketFilterCache.
+func (mr *MockNdisApiStaticFiltersMockRecorder) DisablePacketFilterCache() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DisablePacketFilterCache", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).DisablePacketFilterCache))
+}
+
+// DisablePacketFragmentCache mocks base method.
+func (m *MockNdisApiStaticFilters) DisablePacketFragmentCache() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DisablePacketFragmentCache")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DisablePacketFragmentCache indicates an expected call of DisablePacketFragmentCache.
+func (mr *MockNdisApiStaticFiltersMockRecorder) DisablePacketFragmentCache() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DisablePacketFragmentCache", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).DisablePacketFragmentCache))
+}
+
+// EnablePacketFilterCache mocks base method.
+func (m *MockNdisApiStaticFilters) EnablePacketFilterCache() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnablePacketFilterCache")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// EnablePacketFilterCache indicates an expected call of EnablePacketFilterCache.
+func (mr *MockNdisApiStaticFiltersMockRecorder) EnablePacketFilterCache() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnablePacketFilterCache", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).EnablePacketFilterCache))
+}
+
+// EnablePacketFragmentCache mocks base method.
+func (m *MockNdisApiStaticFilters) EnablePacketFragmentCache() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnablePacketFragmentCache")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// EnablePacketFragmentCache indicates an expected call of EnablePacketFragmentCache.
+func (mr *MockNdisApiStaticFiltersMockRecorder) EnablePacketFragmentCache() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnablePacketFragmentCache", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).EnablePacketFragmentCache))
+}
+
+// GetPacketFilterTable mocks base method.
+func (m *MockNdisApiStaticFilters) GetPacketFilterTable(arg0 uint32) (*ndisapi_go.StaticFilterTable, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPacketFilterTable", arg0)
+	ret0, _ := ret[0].(*ndisapi_go.StaticFilterTable)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetPacketFilterTable indicates an expected call of GetPacketFilterTable.
+func (mr *MockNdisApiStaticFiltersMockRecorder) GetPacketFilterTable(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPacketFilterTable", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).GetPacketFilterTable), arg0)
+}
+
+// GetPacketFilterTableResetStats mocks base method.
+func (m *MockNdisApiStaticFilters) GetPacketFilterTableResetStats() (*ndisapi_go.StaticFilterTable, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPacketFilterTableResetStats")
+	ret0, _ := ret[0].(*ndisapi_go.StaticFilterTable)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetPacketFilterTableResetStats indicates an expected call of GetPacketFilterTableResetStats.
+func (mr *MockNdisApiStaticFiltersMockRecorder) GetPacketFilterTableResetStats() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPacketFilterTableResetStats", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).GetPacketFilterTableResetStats))
+}
+
+// GetPacketFilterTableSize mocks base method.
+func (m *MockNdisApiStaticFilters) GetPacketFilterTableSize() (uint32, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPacketFilterTableSize")
+	ret0, _ := ret[0].(uint32)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetPacketFilterTableSize indicates an expected call of GetPacketFilterTableSize.
+func (mr *MockNdisApiStaticFiltersMockRecorder) GetPacketFilterTableSize() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPacketFilterTableSize", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).GetPacketFilterTableSize))
+}
+
+// InsertStaticFilter mocks base method.
+func (m *MockNdisApiStaticFilters) InsertStaticFilter(filter *ndisapi_go.StaticFilter, position uint32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "InsertStaticFilter", filter, position)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// InsertStaticFilter indicates an expected call of InsertStaticFilter.
+func (mr *MockNdisApiStaticFiltersMockRecorder) InsertStaticFilter(filter, position interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertStaticFilter", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).InsertStaticFilter), filter, position)
+}
+
+// RemoveStaticFilter mocks base method.
+func (m *MockNdisApiStaticFilters) RemoveStaticFilter(index uint32) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveStaticFilter", index)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveStaticFilter indicates an expected call of RemoveStaticFilter.
+func (mr *MockNdisApiStaticFiltersMockRecorder) RemoveStaticFilter(index interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveStaticFilter", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).RemoveStaticFilter), index)
+}
+
+// ResetPacketFilterTable mocks base method.
+func (m *MockNdisApiStaticFilters) ResetPacketFilterTable() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ResetPacketFilterTable")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ResetPacketFilterTable indicates an expected call of ResetPacketFilterTable.
+func (mr *MockNdisApiStaticFiltersMockRecorder) ResetPacketFilterTable() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResetPacketFilterTable", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).ResetPacketFilterTable))
+}
+
+// SetPacketFilterCacheState mocks base method.
+func (m *MockNdisApiStaticFilters) SetPacketFilterCacheState(state bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPacketFilterCacheState", state)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPacketFilterCacheState indicates an expected call of SetPacketFilterCacheState.
+func (mr *MockNdisApiStaticFiltersMockRecorder) SetPacketFilterCacheState(state interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPacketFilterCacheState", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).SetPacketFilterCacheState), state)
+}
+
+// SetPacketFilterTable mocks base method.
+func (m *MockNdisApiStaticFilters) SetPacketFilterTable(packet *ndisapi_go.StaticFilterTable) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPacketFilterTable", packet)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPacketFilterTable indicates an expected call of SetPacketFilterTable.
+func (mr *MockNdisApiStaticFiltersMockRecorder) SetPacketFilterTable(packet interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPacketFilterTable", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).SetPacketFilterTable), packet)
+}
+
+// SetPacketFragmentCacheState mocks base method.
+func (m *MockNdisApiStaticFilters) SetPacketFragmentCacheState(state bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPacketFragmentCacheState", state)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPacketFragmentCacheState indicates an expected call of SetPacketFragmentCacheState.
+func (mr *MockNdisApiStaticFiltersMockRecorder) SetPacketFragmentCacheState(state interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPacketFragmentCacheState", reflect.TypeOf((*MockNdisApiStaticFilters)(nil).SetPacketFragmentCacheState), state)
 }

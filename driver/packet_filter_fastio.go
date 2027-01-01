@@ -221,7 +221,7 @@ func (f *FastIOPacketFilter) filterWorkingThread(ctx context.Context) {
 						currentPacketsSuccess := (*A.FastIOWriteUnion)(unsafe.Pointer(&writeUnion)).GetNumberOfPackets()
 
 						// Copy packets and reset section
-						copy(f.packetBuffer[fastIOPacketsSuccess:], i.FastIOPackets[:currentPacketsSuccess-1])
+						copyPackets(f.packetBuffer[fastIOPacketsSuccess:], i.FastIOPackets[:currentPacketsSuccess-1])
 
 						// For the last packet(s) wait for the write completion if in progress
 						writeUnion = atomic.LoadUint32((*uint32)(unsafe.Pointer(&i.FastIOHeader.FastIOWriteUnion)))
@@ -231,11 +231,11 @@ func (f *FastIOPacketFilter) filterWorkingThread(ctx context.Context) {
 						}
 
 						// Copy the last packet(s)
-						copy(f.packetBuffer[fastIOPacketsSuccess+uint32(currentPacketsSuccess)-1:], i.FastIOPackets[currentPacketsSuccess-1:currentPacketsSuccess])
+						copyPackets(f.packetBuffer[fastIOPacketsSuccess+uint32(currentPacketsSuccess)-1:], i.FastIOPackets[currentPacketsSuccess-1:currentPacketsSuccess])
 
 						if currentPacketsSuccess < i.FastIOHeader.FastIOWriteUnion.GetNumberOfPackets() {
 							currentPacketsSuccess = i.FastIOHeader.FastIOWriteUnion.GetNumberOfPackets()
-							copy(f.packetBuffer[fastIOPacketsSuccess+uint32(currentPacketsSuccess)-1:], i.FastIOPackets[currentPacketsSuccess-1:currentPacketsSuccess])
+							copyPackets(f.packetBuffer[fastIOPacketsSuccess+uint32(currentPacketsSuccess)-1:], i.FastIOPackets[currentPacketsSuccess-1:currentPacketsSuccess])
 						}
 
 						atomic.StoreUint32((*uint32)(unsafe.Pointer(&i.FastIOHeader.FastIOWriteUnion)), 0)
@@ -303,4 +303,11 @@ func (f *FastIOPacketFilter) filterWorkingThread(ctx context.Context) {
 
 func (f *FastIOPacketFilter) GetFilterState() FilterState {
 	return f.filterState
+}
+
+// copyPackets copies packets from a shared memory section, where they are packed.
+func copyPackets(buffer []A.IntermediateBuffer, packets []A.PackedIntermediateBuffer) {
+	for i := 0; i < len(buffer) && i < len(packets); i++ {
+		packets[i].CopyTo(&buffer[i])
+	}
 }

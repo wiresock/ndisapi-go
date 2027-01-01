@@ -162,9 +162,6 @@ func TestIsNdiswanInterfacesRejectsNonMatchingOrUnreadableRegistry(t *testing.T)
 
 func TestNdiswanWindowsFastPathsDoNotReadRegistry(t *testing.T) {
 	api := &NdisApi{}
-	if !api.IsWindows10OrGreater() {
-		t.Skip("existing fast paths require Windows 10 or greater")
-	}
 	previous := openNdiswanRegistryKey
 	openNdiswanRegistryKey = func(string) (ndiswanRegistryKey, error) {
 		t.Fatal("fast path accessed registry")
