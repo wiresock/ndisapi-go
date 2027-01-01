@@ -22,6 +22,7 @@ var testAdapter = A.Handle{'0'}
 type testFilter struct {
 	PacketFilter
 	start func() error
+	api   *A.NdisApi
 }
 
 // forEachFilter runs a test with each filter type. The filters pass all packets and count the callbacks.
@@ -45,26 +46,27 @@ func forEachFilter(t *testing.T, test func(t *testing.T, d *fakeDriver, ctx cont
 			case "simple":
 				var f *SimplePacketFilter
 				f, err = NewSimplePacketFilter(ctx, api, d.adapterList(), callback, callback)
-				filter = testFilter{f, func() error { return f.StartFilter(0) }}
+				filter = testFilter{PacketFilter: f, start: func() error { return f.StartFilter(0) }}
 			case "queued":
 				var f *QueuedPacketFilter
 				f, err = NewQueuedPacketFilter(ctx, api, d.adapterList(), callback, callback)
-				filter = testFilter{f, func() error { return f.StartFilter(0) }}
+				filter = testFilter{PacketFilter: f, start: func() error { return f.StartFilter(0) }}
 			case "multi":
 				multi := func(h A.Handle, b *A.IntermediateBuffer) (A.FilterAction, *A.Handle) {
 					return callback(h, b), nil
 				}
 				var f *QueuedMultiInterfacePacketFilter
 				f, err = NewQueuedMultiInterfacePacketFilter(ctx, api, d.adapterList(), multi, multi)
-				filter = testFilter{f, func() error { return f.StartFilter(0) }}
+				filter = testFilter{PacketFilter: f, start: func() error { return f.StartFilter(0) }}
 			default:
 				var f *FastIOPacketFilter
 				f, err = NewFastIOPacketFilter(ctx, api, d.adapterList(), callback, callback, name == "fastio")
-				filter = testFilter{f, func() error { return f.StartFilter(0) }}
+				filter = testFilter{PacketFilter: f, start: func() error { return f.StartFilter(0) }}
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
+			filter.api = api
 			test(t, d, ctx, cancel, filter, &seen)
 		})
 	}
@@ -444,8 +446,70 @@ func TestFiltersCloseWithoutAdapter(t *testing.T) {
 			t.Fatal(err)
 		}
 		d.setAdapters("adapter1")
-		d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, testAdapter)
+		d.Lock()
+		d.gone[testAdapter] = true
+		d.Unlock()
 		closeInTime(t, filter)
+	})
+}
+
+// An adapter that is only missing in the list may come back in the tunnel mode, so it still needs a reader.
+func TestFiltersKeepRunningForUnlistedAdapter(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.setAdapters("adapter1")
+		d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, testAdapter)
+		if filter.Close() == nil || filter.GetFilterState() != FilterStateRunning {
+			t.Error("filter was closed although the adapter is in the tunnel mode")
+		}
+		d.fail(0, A.Handle{})
+		closeInTime(t, filter)
+		d.expectModes(t, 0)
+	})
+}
+
+// Nobody can read the packets once the NdisApi is closed, so the filter must restore the adapter and stop.
+func TestFiltersCloseAfterNdisApi(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, cancel context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		filter.api.Close()
+		openFake := openDriver
+		openDriver = func() (*A.NdisApi, error) { return nil, windows.ERROR_ACCESS_DENIED }
+		if filter.Close() == nil {
+			t.Error("failure was not reported")
+		}
+		openDriver = openFake
+		closeInTime(t, filter)
+		d.expectModes(t, 0)
+		if d.event(testAdapter) != 0 {
+			t.Error("the packet event is still set")
+		}
+		if filter.start() == nil || filter.GetFilterState() != FilterStateStopped {
+			t.Error("filter was started with a closed NdisApi")
+		}
+	})
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, cancel context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		filter.api.Close()
+		eventually(t, "the filter is stopped", func() bool { return filter.GetFilterState() == FilterStateStopped })
+		d.expectModes(t, 0)
+	})
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		filter.api.Close()
+		openFake := openDriver
+		openDriver = func() (*A.NdisApi, error) { return nil, windows.ERROR_FILE_NOT_FOUND } // uninstalled
+		closeInTime(t, filter)
+		openDriver = openFake
 	})
 }
 
@@ -602,7 +666,7 @@ func TestReadFastIOSection(t *testing.T) {
 // Whatever fails, an adapter must not be in the tunnel mode without a filter that reads its packets.
 func TestMultiFilterUnderRandomFailures(t *testing.T) {
 	names := []string{"adapter0", "adapter1", "adapter2"}
-	for seed := int64(0); seed < 30; seed++ {
+	for seed := int64(0); seed < 100; seed++ {
 		random := rand.New(rand.NewSource(seed))
 		d := newFakeDriver(t, names...)
 		filter := newMultiFilter(t, d)
@@ -616,6 +680,13 @@ func TestMultiFilterUnderRandomFailures(t *testing.T) {
 				}
 			}
 			d.Unlock()
+			var listed []string
+			for _, name := range names {
+				if random.Intn(8) != 0 {
+					listed = append(listed, name)
+				}
+			}
+			d.setAdapters(listed...)
 			name := names[random.Intn(3)]
 			operation := random.Intn(6)
 			var err error
@@ -650,6 +721,7 @@ func TestMultiFilterUnderRandomFailures(t *testing.T) {
 			}
 		}
 		d.fail(0, A.Handle{})
+		d.setAdapters(names...)
 		if err := filter.Close(); err != nil && err != errNotRunning {
 			t.Fatal(err)
 		}

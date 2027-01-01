@@ -71,6 +71,9 @@ func newNetworkInterfaces(api *A.NdisApi, adapters *A.TcpAdapterList, packetEven
 // restoreAdapter has succeeded. If it fails, the filter keeps running, so there is nothing else to clean up
 // and Close can simply be called again.
 
+// openDriver opens another handle of the driver. Tests replace it.
+var openDriver = A.NewNdisApi
+
 // checkHandle reports whether the driver still lists an adapter. It returns errReassigned if the driver has
 // given the handle to another adapter since, which must not be changed.
 func checkHandle(adapter *N.NetworkAdapter) (listed bool, err error) {
@@ -110,6 +113,21 @@ func activateAdapter(adapter *N.NetworkAdapter, mode uint32) error {
 // It returns nil if the adapter does not exist any more, as there is nothing left to restore then.
 func restoreAdapter(adapter *N.NetworkAdapter) error {
 	listed, err := checkHandle(adapter)
+	if err == windows.ERROR_INVALID_HANDLE {
+		// The NdisApi was closed before the filter, so nobody can read the packets any more. Use another handle.
+		api, openErr := openDriver()
+		if openErr == windows.ERROR_FILE_NOT_FOUND {
+			return nil // the driver was removed
+		}
+		if openErr != nil {
+			return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, openErr)
+		}
+		defer api.Close()
+		reopened := *adapter
+		reopened.API = api
+		adapter = &reopened
+		listed, err = checkHandle(adapter)
+	}
 	if err == errReassigned {
 		return nil
 	}
@@ -117,11 +135,18 @@ func restoreAdapter(adapter *N.NetworkAdapter) error {
 		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
 	}
 
-	// An adapter that is not listed may just have lost its TCP/IP binding, so it is worth a try.
-	if err := adapter.Close(); err != nil && listed {
+	// An adapter that is not listed may just have lost its TCP/IP binding and come back later. It only counts as
+	// gone if the driver does not know its handle any more.
+	if err := adapter.Close(); err != nil && (listed || isTunneled(adapter)) {
 		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
 	}
 	return nil
+}
+
+// isTunneled reports whether the driver knows an adapter and has not switched it back to its original mode.
+func isTunneled(adapter *N.NetworkAdapter) bool {
+	mode := A.AdapterMode{AdapterHandle: adapter.GetAdapter()}
+	return adapter.API.GetAdapterMode(&mode) == nil && mode.Flags != 0
 }
 
 // adapterNames returns the names of the listed adapters without the NUL padding.

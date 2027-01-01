@@ -22,6 +22,7 @@ type fakeDriver struct {
 	modes       map[A.Handle]uint32
 	events      map[A.Handle]windows.Handle
 	flushes     map[A.Handle]int
+	gone        map[A.Handle]bool // adapters whose handle the driver does not know any more
 	listEvent   windows.Handle
 	queue       []A.IntermediateBuffer
 	sections    []unsafe.Pointer
@@ -35,13 +36,13 @@ type fakeDriver struct {
 
 func newFakeDriver(t *testing.T, adapterNames ...string) *fakeDriver {
 	t.Helper()
-	d := &fakeDriver{modes: map[A.Handle]uint32{}, events: map[A.Handle]windows.Handle{}, flushes: map[A.Handle]int{}}
+	d := &fakeDriver{modes: map[A.Handle]uint32{}, events: map[A.Handle]windows.Handle{}, flushes: map[A.Handle]int{}, gone: map[A.Handle]bool{}}
 	d.setAdapters(adapterNames...)
 
-	previousIoControl, previousOpen := winio.DeviceIoControl, openRegistrationOwner
+	previousIoControl, previousOpen := winio.DeviceIoControl, openDriver
 	winio.DeviceIoControl = d.deviceIoControl
-	openRegistrationOwner = func() (*A.NdisApi, error) { return &A.NdisApi{}, nil }
-	t.Cleanup(func() { winio.DeviceIoControl, openRegistrationOwner = previousIoControl, previousOpen })
+	openDriver = func() (*A.NdisApi, error) { return &A.NdisApi{}, nil }
+	t.Cleanup(func() { winio.DeviceIoControl, openDriver = previousIoControl, previousOpen })
 
 	return d
 }
@@ -72,6 +73,13 @@ func (d *fakeDriver) deviceIoControl(_ windows.Handle, code uint32, in *byte, si
 		return windows.ERROR_GEN_FAILURE
 	}
 
+	switch code {
+	case A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.IOCTL_NDISRD_GET_ADAPTER_MODE, A.IOCTL_NDISRD_SET_EVENT:
+		if d.gone[*(*A.Handle)(unsafe.Pointer(in))] {
+			return windows.ERROR_INVALID_PARAMETER
+		}
+	}
+
 	pointerSize := uint32(unsafe.Sizeof(uintptr(0)))
 	switch code {
 	case A.IOCTL_NDISRD_GET_TCPIP_INTERFACES:
@@ -84,6 +92,9 @@ func (d *fakeDriver) deviceIoControl(_ windows.Handle, code uint32, in *byte, si
 			}
 		}
 		d.modes[mode.AdapterHandle] = mode.Flags
+	case A.IOCTL_NDISRD_GET_ADAPTER_MODE:
+		mode := (*A.AdapterMode)(unsafe.Pointer(in))
+		mode.Flags = d.modes[mode.AdapterHandle]
 	case A.IOCTL_NDISRD_SET_EVENT:
 		event := (*A.AdapterEvent)(unsafe.Pointer(in))
 		d.events[event.AdapterHandle] = event.Event

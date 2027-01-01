@@ -40,7 +40,7 @@ var _ NdisApiInterface = (*NdisApi)(nil)
 // NdisApi represents the NDISAPI driver interface.
 type NdisApi struct {
 	overlapped     windows.Overlapped
-	fileHandle     windows.Handle
+	fileHandle     windows.Handle // accessed atomically, InvalidHandle once closed
 	isDriverLoaded bool
 	bytesReturned  uint32
 }
@@ -89,9 +89,9 @@ func NewNdisApi() (*NdisApi, error) {
 
 // Close closes the NDISAPI driver handle and event handle. Calling it again is a no-op.
 func (a *NdisApi) Close() {
-	if a.fileHandle != windows.InvalidHandle {
-		windows.CloseHandle(a.fileHandle)
-		a.fileHandle = windows.InvalidHandle
+	closed := windows.InvalidHandle // a constant would overflow
+	if handle := windows.Handle(atomic.SwapUintptr((*uintptr)(&a.fileHandle), uintptr(closed))); handle != closed {
+		windows.CloseHandle(handle)
 	}
 
 	if a.overlapped.HEvent != 0 {
@@ -112,8 +112,14 @@ func (a *NdisApi) GetBytesReturned() uint32 {
 	return atomic.LoadUint32(&a.bytesReturned)
 }
 
-// DeviceIoControl sends a control code directly to the NDISAPI driver.
+// DeviceIoControl sends a control code directly to the NDISAPI driver. It returns windows.ERROR_INVALID_HANDLE
+// after Close was called.
 func (a *NdisApi) DeviceIoControl(service uint32, in unsafe.Pointer, sizeIn uint32, out unsafe.Pointer, sizeOut uint32, SizeRet *uint32, overlapped *windows.Overlapped) error {
+	handle := windows.Handle(atomic.LoadUintptr((*uintptr)(&a.fileHandle)))
+	if handle == windows.InvalidHandle {
+		return windows.ERROR_INVALID_HANDLE
+	}
+
 	// Requests can be issued concurrently, so each call gets its own byte count.
 	var returnedBytes uint32
 	if SizeRet == nil {
@@ -121,7 +127,7 @@ func (a *NdisApi) DeviceIoControl(service uint32, in unsafe.Pointer, sizeIn uint
 	}
 
 	err := winio.DeviceIoControl(
-		a.fileHandle,
+		handle,
 		service,
 		(*byte)(in),
 		sizeIn,

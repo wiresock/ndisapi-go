@@ -32,9 +32,6 @@ const (
 	fastIOPacketBlock = fastIOSectionCount * fastIOPacketsNum
 )
 
-// openRegistrationOwner opens the driver handle that owns the Fast I/O registrations.
-var openRegistrationOwner = A.NewNdisApi
-
 // FastIOPacketFilter filters the packets of a single network interface using memory sections shared
 // with the driver.
 
@@ -100,7 +97,7 @@ func (f *FastIOPacketFilter) initFilter() error {
 		return fmt.Errorf("failed to allocate fast IO memory: %w", err)
 	}
 
-	f.registrationOwner, err = openRegistrationOwner()
+	f.registrationOwner, err = openDriver()
 	if err != nil {
 		return fmt.Errorf("failed to open the driver for fast IO: %w", err)
 	}
