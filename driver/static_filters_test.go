@@ -126,7 +126,7 @@ func (d *filterTable) install(t *testing.T) *StaticFilters {
 		}
 		var entry A.StaticFilter
 		copy((*[size]byte)(unsafe.Pointer(&entry))[:], (*[size]byte)(in)[:])
-		if d.refuseDuplicate && findEntry(&A.StaticFilterTable{StaticFilters: d.entries}, entry.UniqueFilterID) >= 0 {
+		if d.refuseDuplicate && countID(&A.StaticFilterTable{StaticFilters: d.entries}, entry.UniqueFilterID) > 0 {
 			return windows.ERROR_ALREADY_EXISTS
 		}
 		d.entries = append(d.entries[:index:index], append([]A.StaticFilter{entry}, d.entries[index:]...)...)
@@ -373,6 +373,83 @@ func TestRemoveFilterWithDuplicateID(t *testing.T) {
 	}
 }
 
+// Another application may use the ID of a filter that was removed with its process.
+func TestRemoveFilterWithReusedID(t *testing.T) {
+	for name, remove := range map[string]func(*StaticFilters) bool{
+		"position": func(f *StaticFilters) bool { return f.RemoveFilter(0) },
+		"id":       func(f *StaticFilters) bool { return f.RemoveFilterById(5) },
+		"sync":     func(f *StaticFilters) bool { return f.Sync() == nil },
+	} {
+		table := &filterTable{}
+		filters := table.install(t)
+		mine := numbered(1)
+		mine.Protocol, mine.UniqueFilterID, mine.ProcessID = 17, 5, 1234
+		addAll(t, filters, mine, numbered(2))
+		table.exit(1234)
+		table.entries = append(table.entries, foreignWithID(100, 5), foreignWithID(101, 5|companionIDFlag))
+		if !remove(filters) {
+			t.Errorf("%s: filter that is gone was not removed from the list", name)
+		}
+		filters.expect(t, 2)
+		table.expect(t, 2, 100, 101)
+	}
+}
+
+func TestRemoveFilterByIdKeepsUnrelatedIPv6Filter(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	both, single := numbered(1), numbered(2)
+	both.Protocol, both.UniqueFilterID, single.UniqueFilterID = 17, 76, 77
+	addAll(t, filters, both, single)
+	foreign := foreignWithID(100, 77|companionIDFlag)
+	foreign.ValidFields |= A.NETWORK_LAYER_VALID
+	foreign.NetworkFilter.SetIPv6(A.IPv6Filter{ValidFields: A.IP_V6_FILTER_PROTOCOL, Protocol: 6})
+	table.entries = append(table.entries, foreign)
+	entries := append([]A.StaticFilter(nil), table.entries...)
+
+	for _, restarted := range []bool{false, true} {
+		table.entries = append([]A.StaticFilter(nil), entries...)
+		if restarted {
+			filters = &StaticFilters{NdisApi: filters.NdisApi}
+		}
+		if !filters.RemoveFilterById(76) || !filters.RemoveFilterById(77) {
+			t.Error("filter was not removed")
+		}
+		table.expect(t, 100)
+	}
+}
+
+func TestDuplicateOfGeneratedID(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	both := numbered(1)
+	both.Protocol = 17
+	addAll(t, filters, both)
+	for i := 0; i < 2; i++ { // the IPv4 and the IPv6 entry
+		table.entries = append(table.entries[:2:2], foreignWithID(100, table.entries[i].UniqueFilterID))
+		if filters.RemoveFilter(0) || filters.RemoveFilterById(table.entries[0].UniqueFilterID) || len(table.entries) != 3 {
+			t.Error("filter was removed together with one of another application")
+		}
+	}
+
+	// The same applies if a filter that was just added has to be removed again.
+	added := 0
+	table.entries, filters.Filters = nil, nil
+	table.onCall = func(code uint32) error {
+		if code == A.IOCTL_NDISRD_ADD_PACKET_FILTER_BACK {
+			if added++; added == 2 {
+				table.entries = append(table.entries, foreignWithID(100, table.entries[0].UniqueFilterID))
+				return windows.ERROR_GEN_FAILURE
+			}
+		}
+		return nil
+	}
+	if filters.AddFilterBack(&both) {
+		t.Error("failure was not reported")
+	}
+	table.expect(t, 1, 100)
+}
+
 func TestStoreTableWithConflictingCompanionID(t *testing.T) {
 	table := &filterTable{}
 	filters := table.install(t)
@@ -616,8 +693,9 @@ func TestRemoveFilterAfterPartialFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !filters.RemoveFilterById(77) {
-		t.Error("remaining entry was not removed")
+	// It may be a filter of another application, so this takes its own ID.
+	if filters.RemoveFilterById(77) || !filters.RemoveFilterById(77|companionIDFlag) {
+		t.Error("remaining entry was not removed by its own ID only")
 	}
 	filters.expect(t, 2)
 	table.expect(t, 2)
@@ -986,10 +1064,11 @@ func TestStaticFiltersUnderRandomFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 		for id := uint64(1); id <= uint64(next); id++ {
-			left := findEntry(&A.StaticFilterTable{StaticFilters: table.entries}, id) >= 0 ||
-				findEntry(&A.StaticFilterTable{StaticFilters: table.entries}, id|companionIDFlag) >= 0
-			if filters.RemoveFilterById(id) != left {
-				t.Fatalf("seed %d: removing filter %d returned %v", seed, id, !left)
+			for _, entryID := range []uint64{id, id | companionIDFlag} {
+				left := countID(&A.StaticFilterTable{StaticFilters: table.entries}, entryID) > 0
+				if filters.RemoveFilterById(entryID) != left {
+					t.Fatalf("seed %d: removing filter %#x returned %v", seed, entryID, !left)
+				}
 			}
 		}
 		if _, err := filters.LoadTable(); err != nil {

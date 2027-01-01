@@ -38,8 +38,10 @@ type Filter struct {
 	// the upper half are reserved for filters without such an ID.
 	UniqueFilterID uint64
 
-	// entryIDs are the unique IDs of the driver entries of this filter.
-	entryIDs []uint64
+	// entries are the driver entries of this filter as they were added or loaded, without statistics. They tell
+	// the filter apart from one of another application that uses the same ID. They must not be modified, as
+	// copies of the filter share them.
+	entries []A.StaticFilter
 }
 
 // sameNetwork reports whether two addresses match the same packets. A missing mask stands for a single host.
