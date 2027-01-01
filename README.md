@@ -158,6 +158,8 @@ Use only one packet filter for an adapter at a time, also across applications. T
 
 Do not run `QueuedMultiInterfacePacketFilter` together with any other packet filter, even if they use different adapters and even if the other one belongs to another application. It reads with `ReadPacketsUnsorted`, which fetches the packets of all filtered adapters. Its callbacks would also get packets of the other filter's adapters, and the other filter would not see these packets. To filter several adapters, use a single multi-interface filter for all of them.
 
+[ProxiFyre](https://github.com/wiresock/proxifyre) reads in the same way. It also sets every adapter that it does not filter back to the normal mode when it starts or stops and when the adapters change. So do not run any packet filter of this package while ProxiFyre is running.
+
 ## Documentation
 
 Detailed documentation is available at [pkg.go.dev/github.com/wiresock/ndisapi-go/v2](https://pkg.go.dev/github.com/wiresock/ndisapi-go/v2).
