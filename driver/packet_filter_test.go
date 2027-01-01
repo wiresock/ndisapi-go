@@ -5,6 +5,7 @@ package driver
 import (
 	"context"
 	"math/rand"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -462,6 +463,72 @@ func TestFiltersCloseWithoutAdapter(t *testing.T) {
 		cancel()
 		eventually(t, "the filter is stopped", func() bool { return filter.GetFilterState() == FilterStateStopped })
 	})
+}
+
+// The same applies if the adapter is removed while the filter is being closed.
+func TestFiltersCloseWhileAdapterIsRemoved(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.Lock()
+		d.onSetMode = func(A.AdapterMode) error { // called with the lock held
+			list := *d.adapters
+			list.AdapterCount = 1
+			list.AdapterNameList[0], list.AdapterHandle[0] = list.AdapterNameList[1], list.AdapterHandle[1]
+			d.adapters = &list
+			d.gone[testAdapter] = true
+			return windows.ERROR_INVALID_HANDLE
+		}
+		d.Unlock()
+		closeInTime(t, filter)
+	})
+}
+
+// cancelingContext is canceled right after its state was queried once.
+type cancelingContext struct {
+	context.Context
+	once sync.Once
+	then func()
+	done int32 // whether the cancellation was seen
+}
+
+func (c *cancelingContext) Err() error {
+	err := c.Context.Err()
+	if err != nil {
+		atomic.StoreInt32(&c.done, 1)
+	}
+	c.once.Do(c.then)
+	return err
+}
+
+// The monitor must not miss that the context is done while it handles an adapter change.
+func TestMultiFilterMonitorStops(t *testing.T) {
+	d := newFakeDriver(t, "adapter0")
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var filter *QueuedMultiInterfacePacketFilter
+	ready := make(chan struct{})
+	ctx := &cancelingContext{Context: parent, then: func() {
+		<-ready
+		_ = filter.adapterEvent.Reset()
+		cancel()
+		for i := 0; i < 1000; i++ { // until the signal is there
+			if event, _ := filter.adapterEvent.Wait(0); event == windows.WAIT_OBJECT_0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}}
+	filter, err := NewQueuedMultiInterfacePacketFilter(ctx, &A.NdisApi{}, d.adapterList(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(ready)
+	if err := filter.adapterEvent.Signal(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the monitor has seen the cancellation", func() bool { return atomic.LoadInt32(&ctx.done) != 0 })
 }
 
 // A request also fails with the error for an adapter that is gone if the NdisApi was closed in the meantime.

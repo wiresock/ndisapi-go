@@ -113,7 +113,7 @@ func activateAdapter(adapter *N.NetworkAdapter, mode uint32) error {
 // restoreAdapter switches an adapter back to its original mode and drops the packets still queued for it.
 // It returns nil if the adapter does not exist any more, as there is nothing left to restore then.
 func restoreAdapter(adapter *N.NetworkAdapter) error {
-	listed, err := checkHandle(adapter)
+	_, err := checkHandle(adapter)
 	if err == windows.ERROR_INVALID_HANDLE {
 		// The NdisApi was closed before the filter, so nobody can read the packets any more. Use another handle.
 		api, openErr := openDriver()
@@ -127,7 +127,7 @@ func restoreAdapter(adapter *N.NetworkAdapter) error {
 		reopened := *adapter
 		reopened.API = api
 		adapter = &reopened
-		listed, err = checkHandle(adapter)
+		_, err = checkHandle(adapter)
 	}
 	if err == errReassigned {
 		return nil
@@ -136,9 +136,13 @@ func restoreAdapter(adapter *N.NetworkAdapter) error {
 		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
 	}
 
-	// An adapter that is not listed may just have lost its TCP/IP binding and come back later.
-	if err := adapter.Close(); err != nil && (listed || mayBeTunneled(adapter)) {
-		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
+	if err := adapter.Close(); err != nil {
+		// The adapter may have been removed since. One that is not listed may also just have lost its TCP/IP
+		// binding and come back later.
+		listed, listErr := checkHandle(adapter)
+		if listErr != errReassigned && (listed || listErr != nil || mayBeTunneled(adapter)) {
+			return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
+		}
 	}
 	return nil
 }

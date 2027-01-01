@@ -212,10 +212,11 @@ func (f *QueuedMultiInterfacePacketFilter) monitorAdapterChanges() {
 		if _, err := f.adapterEvent.Wait(windows.INFINITE); err != nil {
 			return
 		}
-		if f.ctx.Err() != nil {
+		if err := f.adapterEvent.Reset(); err != nil {
 			return
 		}
-		if err := f.adapterEvent.Reset(); err != nil {
+		// Checked after the reset, which may have cleared the signal sent when the context was done.
+		if f.ctx.Err() != nil {
 			return
 		}
 		f.onNetworkAdapterChange()
