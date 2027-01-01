@@ -363,7 +363,8 @@ func (f *StaticFilters) Sync() error {
 
 // StoreTable replaces the filter table of the driver with the current filter list, and gives every filter a
 // unique ID. Filters of processes that have exited are stored again, unless they are dropped with Sync first.
-// If loaded filters have conflicting IDs, which the driver allows, only one of them keeps its ID.
+// If filters were loaded with conflicting IDs, which the driver allows, only one of them keeps its ID. It fails if
+// the UniqueFilterID of a filter was changed to an ID that another one has.
 func (f *StaticFilters) StoreTable() error {
 	// The driver refuses an empty table, it has to be reset instead.
 	if len(f.Filters) == 0 {
@@ -374,38 +375,52 @@ func (f *StaticFilters) StoreTable() error {
 	}
 
 	filters := append([]Filter(nil), f.Filters...)
+	entries := make([][]A.StaticFilter, len(filters))
+	ids := make([]uint64, len(filters))
 	used := make(map[uint64]bool)
+	loaded := make(map[uint64]bool) // the IDs in used that a filter was loaded with
 	for i := range filters {
-		if id := filters[i].UniqueFilterID; id != 0 {
-			if used[id] {
-				if !filters[i].hasLoadedID() {
+		var err error
+		if entries[i], err = toStaticFilters(&filters[i]); err != nil {
+			return fmt.Errorf("invalid filter %d: %v", i, err)
+		}
+		id := filters[i].UniqueFilterID
+		if id&companionIDFlag != 0 && (len(entries[i]) > 1 || !filters[i].hasLoadedID(id)) {
+			return fmt.Errorf("invalid filter %d: %v", i, errReservedID)
+		}
+		if id == 0 {
+			id = filters[i].hiddenID()
+		}
+		if len(entries[i]) > 1 && id&companionIDFlag != 0 {
+			id = 0
+		}
+		// Two filters may only have the same ID if they were loaded with it. Otherwise one of them was changed, and
+		// the other one must not lose its ID without an error.
+		claimed := claimedIDs(id, len(entries[i]))
+		for _, c := range claimed {
+			if used[c] {
+				if !loaded[c] || !filters[i].hasLoadedID(c) {
 					return fmt.Errorf("invalid filter %d: %v", i, errDuplicateID)
 				}
-				filters[i].UniqueFilterID, filters[i].entries = 0, nil
-				continue
+				id = 0
 			}
-			if id&companionIDFlag != 0 && filters[i].StaticFilter == nil {
-				return fmt.Errorf("invalid filter %d: %v", i, errReservedID)
-			}
-			used[id] = true
+		}
+		if id == 0 {
+			filters[i].UniqueFilterID = 0
+			continue
+		}
+		ids[i] = id
+		for _, c := range claimed {
+			used[c], loaded[c] = true, filters[i].hasLoadedID(c)
 		}
 	}
 
 	table := &A.StaticFilterTable{}
 	for i := range filters {
-		entries, err := toStaticFilters(&filters[i])
-		if err != nil {
+		if err := assignIDs(&filters[i], entries[i], ids[i], used); err != nil {
 			return fmt.Errorf("invalid filter %d: %v", i, err)
 		}
-		err = assignIDs(&filters[i], entries, used)
-		if err == errDuplicateID && filters[i].hasLoadedID() {
-			filters[i].UniqueFilterID, filters[i].entries = 0, nil
-			err = assignIDs(&filters[i], entries, used)
-		}
-		if err != nil {
-			return fmt.Errorf("invalid filter %d: %v", i, err)
-		}
-		table.StaticFilters = append(table.StaticFilters, entries...)
+		table.StaticFilters = append(table.StaticFilters, entries[i]...)
 	}
 	table.TableSize = uint32(len(table.StaticFilters))
 
@@ -417,9 +432,35 @@ func (f *StaticFilters) StoreTable() error {
 	return nil
 }
 
-// hasLoadedID reports whether the filter still has the unique ID it was loaded with.
-func (f *Filter) hasLoadedID() bool {
-	return f.StaticFilter != nil && len(f.entries) > 0 && f.entries[0].UniqueFilterID == f.UniqueFilterID
+// hasLoadedID reports whether the filter was loaded with the given unique ID, or has it without showing it.
+func (f *Filter) hasLoadedID(id uint64) bool {
+	for i := range f.entries {
+		if f.entries[i].ValidFields&A.FILTER_ID_VALID != 0 && f.entries[i].UniqueFilterID == id {
+			return f.StaticFilter != nil || f.UniqueFilterID == 0
+		}
+	}
+	return false
+}
+
+// hiddenID returns the unique ID in the driver of a filter without a UniqueFilterID, if StoreTable has to keep it.
+func (f *Filter) hiddenID() uint64 {
+	if len(f.entries) > 0 && f.entries[0].ValidFields&A.FILTER_ID_VALID != 0 {
+		if id := f.entries[0].UniqueFilterID; isGeneratedID(id) || id&companionIDFlag != 0 {
+			return id
+		}
+	}
+	return 0
+}
+
+// claimedIDs returns the unique IDs of the driver entries of a filter with the given ID.
+func claimedIDs(id uint64, entries int) []uint64 {
+	if id == 0 {
+		return nil
+	}
+	if entries > 1 {
+		return []uint64{id, id | companionIDFlag}
+	}
+	return []uint64{id}
 }
 
 // LoadTable loads the filter table from the driver. An empty table is not an error.
@@ -572,17 +613,18 @@ func (f *StaticFilters) prepare(filter *Filter) (Filter, []A.StaticFilter, error
 			}
 		}
 	}
-	if filter.UniqueFilterID != 0 && used[filter.UniqueFilterID] {
-		return Filter{}, nil, errDuplicateID
-	}
-
 	added := *filter
 	added.entries = nil // may be a copy of a filter in the list
 	entries, err := toStaticFilters(&added)
 	if err != nil {
 		return Filter{}, nil, err
 	}
-	if err := assignIDs(&added, entries, used); err != nil {
+	for _, id := range claimedIDs(filter.UniqueFilterID, len(entries)) {
+		if used[id] {
+			return Filter{}, nil, errDuplicateID
+		}
+	}
+	if err := assignIDs(&added, entries, filter.UniqueFilterID, used); err != nil {
 		return Filter{}, nil, err
 	}
 	if filter.UniqueFilterID != 0 {
@@ -644,31 +686,19 @@ func isIPv6Companion(first *Filter, entry *A.StaticFilter) bool {
 	return true
 }
 
-// assignIDs gives each driver entry of a filter a unique ID that is not in used, keeping the ones it has. It
-// stores a copy of the entries in the filter.
-func assignIDs(filter *Filter, entries []A.StaticFilter, used map[uint64]bool) error {
-	isFree := func(id uint64) bool {
-		return !used[id] && !(len(entries) > 1 && (used[id|companionIDFlag] || id&companionIDFlag != 0))
-	}
-
-	id, stored := filter.UniqueFilterID, uint64(0)
-	if len(filter.entries) > 0 {
-		stored = filter.entries[0].UniqueFilterID
-	}
-	if id != 0 {
-		if len(entries) > 1 && (used[id|companionIDFlag] || id&companionIDFlag != 0) {
-			return errDuplicateID
-		}
-	} else if isFree(stored) && (isGeneratedID(stored) || stored&companionIDFlag != 0) {
-		id = stored
-	}
+// assignIDs gives the driver entries of a filter the given unique ID, or a generated one that is not in used if it
+// is 0. It stores a copy of the entries in the filter.
+func assignIDs(filter *Filter, entries []A.StaticFilter, id uint64, used map[uint64]bool) error {
 	for id == 0 {
 		var random [4]byte
 		if _, err := rand.Read(random[:]); err != nil {
 			return fmt.Errorf("failed to generate a filter ID: %v", err)
 		}
-		if id = generatedIDPrefix<<32 | uint64(binary.LittleEndian.Uint32(random[:])); !isFree(id) {
-			id = 0
+		id = generatedIDPrefix<<32 | uint64(binary.LittleEndian.Uint32(random[:]))
+		for _, c := range claimedIDs(id, len(entries)) {
+			if used[c] {
+				id = 0
+			}
 		}
 	}
 

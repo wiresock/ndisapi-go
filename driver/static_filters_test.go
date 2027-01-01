@@ -1134,3 +1134,72 @@ func TestAddFilterIgnoresUnusedIDField(t *testing.T) {
 		t.Error("filter with an ID in use was added")
 	}
 }
+
+// A filter must not lose its ID to another one without an error, in whatever order they are stored.
+func TestStoreTableRefusesTakenID(t *testing.T) {
+	table := &filterTable{}
+	filters := table.install(t)
+	first, second, both, plain := numbered(1), numbered(2), numbered(3), numbered(4)
+	first.UniqueFilterID, second.UniqueFilterID = 5, 6
+	both.Protocol, both.UniqueFilterID = 17, 7
+	addAll(t, filters, first, second, both, plain)
+	generated := table.entries[4].UniqueFilterID
+	lone := foreignWithID(5, 8|companionIDFlag)
+	lone.ValidFields |= A.NETWORK_LAYER_VALID
+	lone.NetworkFilter.SetIPv6(A.IPv6Filter{ValidFields: A.IP_V6_FILTER_PROTOCOL, Protocol: 6})
+	table.entries = append(table.entries, lone)
+	entries := append([]A.StaticFilter(nil), table.entries...)
+
+	for _, test := range []struct {
+		index int
+		id    uint64
+	}{{0, 6}, {1, 5}, {0, 7}, {2, 5}, {3, 5}, {0, generated}, {2, generated}, {2, 8}, {0, 7 | companionIDFlag}, {2, 7 | companionIDFlag}} {
+		if _, err := filters.LoadTable(); err != nil {
+			t.Fatal(err)
+		}
+		filters.expect(t, 1, 2, 3, 4, 5)
+		filters.Filters[test.index].UniqueFilterID = test.id
+		if filters.StoreTable() == nil {
+			t.Errorf("filter %d has got the ID %#x of another one", test.index, test.id)
+			table.entries = append([]A.StaticFilter(nil), entries...)
+		}
+	}
+
+	// Filters can still swap their IDs.
+	if _, err := filters.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	filters.Filters[0].UniqueFilterID, filters.Filters[1].UniqueFilterID = 6, 5
+	if err := filters.StoreTable(); err != nil {
+		t.Fatal(err)
+	}
+	if !filters.RemoveFilterById(5) {
+		t.Error("filter was not removed")
+	}
+	filters.expect(t, 1, 3, 4, 5)
+}
+
+func TestStoreTableIgnoresUnusedIDField(t *testing.T) {
+	for _, id := range []uint64{7, 7 | companionIDFlag, generatedIDPrefix << 32} {
+		unused := foreignWithID(1, id)
+		unused.ValidFields &^= A.FILTER_ID_VALID
+		table := &filterTable{entries: []A.StaticFilter{unused}}
+		filters := table.install(t)
+		if _, err := filters.LoadTable(); err != nil {
+			t.Fatal(err)
+		}
+		added := numbered(2)
+		added.Protocol, added.UniqueFilterID = 17, 7
+		addAll(t, filters, added)
+		if err := filters.StoreTable(); err != nil {
+			t.Fatal(err)
+		}
+		if got := table.entries[0].UniqueFilterID; got == id || !isGeneratedID(got) {
+			t.Errorf("the unused ID %#x was replaced by %#x", id, got)
+		}
+		if !filters.RemoveFilterById(7) {
+			t.Error("filter was not removed")
+		}
+		table.expect(t, 1)
+	}
+}
