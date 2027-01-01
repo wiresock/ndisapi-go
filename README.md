@@ -14,7 +14,7 @@ A Go library providing a comprehensive user-mode interface to the Windows Packet
 - **Packet Injection**: Inject custom packets into the network stack.
 - **Multi-Adapter Support**: Interact with multiple network interfaces simultaneously.
 - **High Performance**: Designed for minimal overhead, ensuring efficient network processing.
-- **Thread Safety**: Safe for use in concurrent applications.
+- **Concurrency**: `NdisApi` can send requests from several goroutines, and a packet filter can be started and closed from any of them. `StaticFilters` has no lock, so only use it from one goroutine at a time.
 
 ## Requirements
 
@@ -48,7 +48,7 @@ Add `/v2` to the import paths, for example `github.com/wiresock/ndisapi-go/v2/dr
 - Static filters need driver version 3.7.1 or later, and `driver.NewStaticFilters` returns an error for older ones.
 - `GetIntermediateBufferPoolSize` returns `(uint32, error)`.
 - `NetworkAdapter.Close` and the `FilterNetworkAdapter`, `UnfilterNetworkAdapter` and `UpdateAdaptersFilterState` methods of the multi-interface filter return an error.
-- A packet filter keeps running if its `Close` returns an error.
+- A packet filter keeps running if its `Close` fails to restore the adapter.
 - `AddFilterFront`, `AddFilterBack`, `InsertFilter` and `RemoveFilter` of `driver.StaticFilters` return an error instead of a `bool`. `StaticFilters.Close` and `RemoveFiltersIf` return an error as well.
 - `ReadPacket` and `ReadPackets` return an error instead of a `bool`, which was `true` on failure. The error is `nil` if packets were read.
 - `UniqueFilterID` and `ProcessID` are new in `driver.Filter`. `UniqueFilterID` must be unique among all filters in the driver, and its highest bit must not be set.
@@ -115,11 +115,11 @@ func main() {
 		log.Panic(fmt.Errorf("failed to create queued_packet_filter: %v", err))
 	}
 
-	// Allocate a packet filter
+	// Let incoming packets from this address pass without calling the function above
 	if err := staticFilter.AddFilterBack(&driver.Filter{
 		AdapterHandle: ndisapi.Handle{}, // empty handle applies to all adapters
 		Action:        ndisapi.FilterActionPass,
-		SourceAddress: net.IPNet{IP: net.ParseIP("192.168.1.100"), Mask: net.CIDRMask(0, 32)},
+		SourceAddress: net.IPNet{IP: net.ParseIP("192.168.1.100"), Mask: net.CIDRMask(32, 32)},
 	}); err != nil {
 		log.Panic(fmt.Errorf("failed to add static filter: %v", err))
 	}
@@ -156,7 +156,7 @@ func main() {
 
 Call `Close` on a packet filter before closing the `NdisApi` instance, so that the adapter returns to its normal mode. If the instance was closed first, the traffic of the adapter is blocked until the filter is closed as well. The filter also closes itself when the context given to its constructor is canceled.
 
-An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. Call `Close` again to retry. If the adapter was removed, there is nothing to reset, and `Close` only stops the filter.
+An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. Call `Close` again to retry, but only while `GetFilterState` returns `FilterStateRunning`. `Close` also returns an error for a filter that has already stopped, for example because its context was canceled, and calling it again does not change that. If the adapter was removed, there is nothing to reset, and `Close` only stops the filter.
 
 Use only one packet filter for an adapter at a time, also across applications. The driver has a single mode and packet event for each adapter, so a second filter would replace those of the first one.
 

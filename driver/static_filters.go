@@ -22,6 +22,8 @@ var ErrFilterNotFound = errors.New("no filter has this unique ID")
 // may change the table too. Filters is not updated in these cases, call Sync to do so. The filters are
 // tracked by their unique IDs, so changing or removing one of them never affects a different one. Filters
 // that LoadTable has found without such an ID cannot be removed until StoreTable has given them one.
+//
+// StaticFilters has no lock. Its methods and Filters must not be used by several goroutines at the same time.
 type StaticFilters struct {
 	*A.NdisApi
 	Filters []Filter

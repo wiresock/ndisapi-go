@@ -397,6 +397,9 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 //
 // If an adapter cannot be restored, Close returns an error and the filter keeps running on this adapter,
 // because its traffic would be blocked otherwise. Close can be called again to retry.
+//
+// Close also returns an error if the filter is not running, for example because it was closed when its context was
+// canceled. So only call it again while GetFilterState returns FilterStateRunning.
 func (f *QueuedMultiInterfacePacketFilter) Close() error {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()

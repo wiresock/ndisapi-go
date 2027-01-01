@@ -143,6 +143,9 @@ func (f *SimplePacketFilter) StartFilter(adapterIdx int) error {
 //
 // If the adapter cannot be restored, Close returns an error and the filter keeps running, because the traffic
 // of the adapter would be blocked otherwise. Close can be called again to retry.
+//
+// Close also returns an error if the filter is not running, for example because it was closed when its context was
+// canceled. So only call it again while GetFilterState returns FilterStateRunning.
 func (f *SimplePacketFilter) Close() error {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
