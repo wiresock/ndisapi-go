@@ -34,7 +34,11 @@ const (
 
 // FastIOPacketFilter filters the packets of a single network interface using memory sections shared
 // with the driver.
-
+//
+// The order of the packets is not guaranteed. In rare cases, a packet is filtered and passed on after the one that
+// follows it (seen with driver 3.8.4). The memory has several sections, and nothing tells which of them has the
+// older packets if the driver starts to use another one while the worker is reading. Use one of the other filters
+// if the order matters.
 type FastIOPacketFilter struct {
 	*A.NdisApi
 	ctx context.Context
