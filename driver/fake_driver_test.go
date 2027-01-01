@@ -3,6 +3,7 @@
 package driver
 
 import (
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,16 @@ type fakeDriver struct {
 	failCode    uint32   // this request fails
 	failAdapter A.Handle // if set, only SET_ADAPTER_MODE and SET_EVENT requests for this adapter fail
 	invalidSize int
+}
+
+// TestMain keeps the tests away from a driver that is installed on the computer. A filter that a failed test
+// left running retries in the background, also after the fake driver of that test is gone.
+func TestMain(m *testing.M) {
+	winio.DeviceIoControl = func(windows.Handle, uint32, *byte, uint32, *byte, uint32, *uint32, *windows.Overlapped) error {
+		return windows.ERROR_ACCESS_DENIED
+	}
+	openDriver = func() (*A.NdisApi, error) { return nil, windows.ERROR_ACCESS_DENIED }
+	os.Exit(m.Run())
 }
 
 func newFakeDriver(t *testing.T, adapterNames ...string) *fakeDriver {
