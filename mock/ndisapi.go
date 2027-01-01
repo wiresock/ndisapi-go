@@ -9,7 +9,7 @@ import (
 	unsafe "unsafe"
 
 	gomock "github.com/golang/mock/gomock"
-	ndisapi "github.com/wiresock/ndisapi-go"
+	ndisapi "github.com/wiresock/ndisapi-go/v2"
 	windows "golang.org/x/sys/windows"
 )
 

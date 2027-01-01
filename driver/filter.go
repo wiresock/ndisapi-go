@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"net"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 type Filter struct {

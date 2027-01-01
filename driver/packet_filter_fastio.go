@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	A "github.com/wiresock/ndisapi-go"
-	N "github.com/wiresock/ndisapi-go/netlib"
+	A "github.com/wiresock/ndisapi-go/v2"
+	N "github.com/wiresock/ndisapi-go/v2/netlib"
 
 	"golang.org/x/sys/windows"
 )

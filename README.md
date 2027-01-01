@@ -37,7 +37,7 @@ A Go library providing a comprehensive user-mode interface to the Windows Packet
    Use `go get` to install the package:
 
    ```sh
-   go get github.com/wiresock/ndisapi-go
+   go get github.com/wiresock/ndisapi-go/v2
    ```
 
 ## Usage
@@ -53,8 +53,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/wiresock/ndisapi-go"
-	"github.com/wiresock/ndisapi-go/driver"
+	"github.com/wiresock/ndisapi-go/v2"
+	"github.com/wiresock/ndisapi-go/v2/driver"
 )
 
 func main() {
@@ -119,7 +119,7 @@ func main() {
 
 ## Documentation
 
-Detailed documentation is available at [pkg.go.dev/github.com/wiresock/ndisapi-go](https://pkg.go.dev/github.com/wiresock/ndisapi-go).
+Detailed documentation is available at [pkg.go.dev/github.com/wiresock/ndisapi-go/v2](https://pkg.go.dev/github.com/wiresock/ndisapi-go/v2).
 
 ## Examples
 

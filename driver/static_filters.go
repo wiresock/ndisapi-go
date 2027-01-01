@@ -5,7 +5,7 @@ package driver
 import (
 	"fmt"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 type StaticFilters struct {

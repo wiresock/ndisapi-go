@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/windows"
 
-	"github.com/wiresock/ndisapi-go"
-	mock_ndisapi "github.com/wiresock/ndisapi-go/mock"
+	"github.com/wiresock/ndisapi-go/v2"
+	mock_ndisapi "github.com/wiresock/ndisapi-go/v2/mock"
 )
 
 func TestNdisApi_Close(t *testing.T) {

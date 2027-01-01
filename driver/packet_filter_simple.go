@@ -11,8 +11,8 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	A "github.com/wiresock/ndisapi-go"
-	N "github.com/wiresock/ndisapi-go/netlib"
+	A "github.com/wiresock/ndisapi-go/v2"
+	N "github.com/wiresock/ndisapi-go/v2/netlib"
 )
 
 type MultiRequestBuffer [unsafe.Sizeof(A.EtherMultiRequest{}) + unsafe.Sizeof(A.EthernetPacket{})*(A.MaximumPacketBlock-1)]byte
