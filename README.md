@@ -49,8 +49,10 @@ Add `/v2` to the import paths, for example `github.com/wiresock/ndisapi-go/v2/dr
 - `GetIntermediateBufferPoolSize` returns `(uint32, error)`.
 - `NetworkAdapter.Close` and the `FilterNetworkAdapter`, `UnfilterNetworkAdapter` and `UpdateAdaptersFilterState` methods of the multi-interface filter return an error.
 - A packet filter keeps running if its `Close` returns an error.
-- `UniqueFilterID` and `ProcessID` are new in `driver.Filter`. `UniqueFilterID` must be unique among all filters in the driver.
+- `UniqueFilterID` and `ProcessID` are new in `driver.Filter`. `UniqueFilterID` must be unique among all filters in the driver, and its highest bit must not be set.
 - A `driver.Filter` that only sets the protocol applies to both IPv4 and IPv6.
+- `StaticFilters.LoadTable` returns an empty table instead of an error if the driver has no filters.
+- The adapter indexes given to `StartFilter` of the multi-interface filter only apply until `Close`. They are added to the adapters set with `FilterNetworkAdapter`, and are no longer ignored if there are any.
 - `NdisApiInterface` has the new method `DeleteStaticFilterById`, `RASLinkInfo` addresses are arrays, and the packets of `FastIOSection` have a new type.
 - `NetworkAdapter.InternalName` has no NUL padding.
 - The `UnsortedReadSendRequest` type is no longer exported. Use the methods that send and read unsorted packets.
