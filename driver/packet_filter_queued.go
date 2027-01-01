@@ -215,7 +215,7 @@ func (q *QueuedPacketFilter) packetRead(ctx context.Context) {
 		readRequest := packetBlock.GetReadRequest()
 
 		// Read before waiting: the previous batch may have left packets in the driver queue.
-		for q.ReadPackets(readRequest) || readRequest.PacketsSuccess == 0 {
+		for q.ReadPackets(readRequest) != nil || readRequest.PacketsSuccess == 0 {
 			if _, err := q.networkInterfaces[q.adapter].WaitEvent(windows.INFINITE); err != nil {
 				return
 			}

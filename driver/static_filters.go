@@ -13,6 +13,9 @@ import (
 	A "github.com/wiresock/ndisapi-go/v2"
 )
 
+// ErrFilterNotFound is returned by StaticFilters.RemoveFilterById if there is nothing to remove.
+var ErrFilterNotFound = errors.New("no filter has this unique ID")
+
 // StaticFilters manages the static filter table of the driver.
 //
 // The driver removes a filter with a ProcessID on its own when that process exits, and other applications
@@ -67,50 +70,52 @@ func checkDriverVersion(version uint32) error {
 	return nil
 }
 
-// Close removes all filters from the driver.
-func (f *StaticFilters) Close() {
-	if err := f.ResetPacketFilterTable(); err == nil {
-		f.Filters = []Filter{}
+// Close removes all filters from the driver, including those of other applications. If this fails, Filters is
+// not changed and Close can be called again.
+func (f *StaticFilters) Close() error {
+	if err := f.ResetPacketFilterTable(); err != nil {
+		return fmt.Errorf("failed to reset the filter table: %w", err)
 	}
+	f.Filters = []Filter{}
+	return nil
 }
 
-// AddFilterFront adds a filter to the front of the filter list.
-func (f *StaticFilters) AddFilterFront(filter *Filter) bool {
+// AddFilterFront adds a filter to the front of the filter list. If it returns an error, the list is not changed.
+func (f *StaticFilters) AddFilterFront(filter *Filter) error {
 	added, entries, err := f.prepare(filter)
 	if err != nil {
-		return false
+		return err
 	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		if err := f.NdisApi.AddStaticFilterFront(&entries[i]); err != nil {
-			f.withdrawEntries(entries[i+1:])
-			return false
+			return f.withdrawAfter(fmt.Errorf("failed to add the filter: %w", err), entries[i+1:])
 		}
 	}
 	f.Filters = append([]Filter{added}, f.Filters...)
-	return true
+	return nil
 }
 
-// AddFilterBack adds a filter to the back of the filter list.
-func (f *StaticFilters) AddFilterBack(filter *Filter) bool {
+// AddFilterBack adds a filter to the back of the filter list. If it returns an error, the list is not changed.
+func (f *StaticFilters) AddFilterBack(filter *Filter) error {
 	added, entries, err := f.prepare(filter)
 	if err != nil {
-		return false
+		return err
 	}
 	for i := range entries {
 		if err := f.NdisApi.AddStaticFilterBack(&entries[i]); err != nil {
-			f.withdrawEntries(entries[:i])
-			return false
+			return f.withdrawAfter(fmt.Errorf("failed to add the filter: %w", err), entries[:i])
 		}
 	}
 	f.Filters = append(f.Filters, added)
-	return true
+	return nil
 }
 
-// InsertFilter inserts a filter at the specified position in the filter list.
-func (f *StaticFilters) InsertFilter(filter *Filter, position int) bool {
+// InsertFilter inserts a filter at the specified position in the filter list. If it returns an error, the list is
+// not changed.
+func (f *StaticFilters) InsertFilter(filter *Filter, position int) error {
 	switch {
 	case position < 0 || position > len(f.Filters):
-		return false
+		return errInvalidPosition
 	case position == 0:
 		return f.AddFilterFront(filter)
 	case position == len(f.Filters):
@@ -119,31 +124,35 @@ func (f *StaticFilters) InsertFilter(filter *Filter, position int) bool {
 
 	added, entries, err := f.prepare(filter)
 	if err != nil {
-		return false
+		return err
 	}
-	if !f.insertEntries(entries, position) {
-		return false
+	if err := f.insertEntries(entries, position); err != nil {
+		return err
 	}
 
 	filters := append([]Filter(nil), f.Filters[:position]...)
 	f.Filters = append(append(filters, added), f.Filters[position:]...)
-	return true
+	return nil
 }
 
 // insertEntries puts entries in front of the first filter at or after position that the driver still has. It
 // fails if the driver has the filters before and after position in a different order than the list.
-func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bool {
+func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) error {
 	// The driver only inserts by index, which is wrong if a process exits or another application changes the
 	// table after it was read. This is rare, so the result is checked and the insertion is repeated if needed.
+	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
 		table, err := f.readTable()
-		if err != nil || containsID(table, entries) {
-			return false
+		if err != nil {
+			return err
+		}
+		if containsID(table, entries) {
+			return errDuplicateID
 		}
 		located := f.locate(table)
 		index := firstEntry(located[position:])
 		if index >= 0 && lastEntry(located[:position]) > index {
-			return false
+			return errDifferentOrder
 		}
 
 		var added []A.StaticFilter
@@ -156,6 +165,7 @@ func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bo
 				err = f.NdisApi.InsertStaticFilter(&entry, uint32(index))
 			}
 			if err != nil {
+				err = fmt.Errorf("failed to insert the filter: %w", err)
 				break // the index may be out of range by now
 			}
 			added = append(added, entry)
@@ -163,45 +173,59 @@ func (f *StaticFilters) insertEntries(entries []A.StaticFilter, position int) bo
 
 		if err == nil {
 			if table, err = f.readTable(); err != nil {
-				f.withdrawEntries(added)
-				return false
+				return f.withdrawAfter(err, added)
 			}
 			located = f.locate(table)
 			first := findEntry(table, &entries[0])
 			last := findEntry(table, &entries[len(entries)-1])
 			next := firstEntry(located[position:])
 			if first > lastEntry(located[:position]) && last >= first && (next < 0 || last < next) {
-				return true
+				return nil
 			}
+			err = errTableChanges
 		}
-		if !f.withdrawEntries(added) {
-			return false
+		if withdrawErr := f.withdrawEntries(added); withdrawErr != nil {
+			return leftBehind(err, withdrawErr)
 		}
+		lastErr = err
 	}
-	return false
+	return lastErr
 }
 
-// withdrawEntries removes entries that were just added and reports whether none of them is left. An entry that
+// withdrawEntries removes entries that were just added and returns an error if any of them is left. An entry that
 // cannot be removed without one of another application is left behind.
-func (f *StaticFilters) withdrawEntries(added []A.StaticFilter) bool {
-	success := true
+func (f *StaticFilters) withdrawEntries(added []A.StaticFilter) error {
+	var firstErr error
 	for i := len(added) - 1; i >= 0; i-- {
-		if !f.removeEntries(added[i : i+1]) {
-			success = false
+		if err := f.removeEntries(added[i : i+1]); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return success
+	return firstErr
 }
 
-// removeEntries removes the given entries and reports whether none of them is left. An entry with the same ID but
-// different conditions is not one of them: the ID was used again after the original entry was gone. Nothing is
+// withdrawAfter removes entries that were just added because of the given error, and returns that error.
+func (f *StaticFilters) withdrawAfter(err error, added []A.StaticFilter) error {
+	if withdrawErr := f.withdrawEntries(added); withdrawErr != nil {
+		return leftBehind(err, withdrawErr)
+	}
+	return err
+}
+
+// leftBehind adds to an error that the driver still has a part of the filter.
+func leftBehind(err, withdrawErr error) error {
+	return fmt.Errorf("%w; a part of the filter is left in the driver: %v", err, withdrawErr)
+}
+
+// removeEntries removes the given entries and returns an error if any of them is left. An entry with the same ID
+// but different conditions is not one of them: the ID was used again after the original entry was gone. Nothing is
 // removed if the driver has several entries with one of the IDs, because it only removes all of them at once.
 //
 // The driver cannot compare the conditions itself, so this is not safe against a change between the two requests.
-func (f *StaticFilters) removeEntries(entries []A.StaticFilter) bool {
+func (f *StaticFilters) removeEntries(entries []A.StaticFilter) error {
 	table, err := f.readTable()
 	if err != nil {
-		return false
+		return err
 	}
 	var ids []uint64
 	for i := range entries {
@@ -209,23 +233,27 @@ func (f *StaticFilters) removeEntries(entries []A.StaticFilter) bool {
 			continue
 		}
 		id := entries[i].UniqueFilterID
-		if entries[i].ValidFields&A.FILTER_ID_VALID == 0 || countID(table, id) > 1 {
-			return false
+		if entries[i].ValidFields&A.FILTER_ID_VALID == 0 {
+			return errNoID
+		}
+		if countID(table, id) > 1 {
+			return errAmbiguousID
 		}
 		ids = append(ids, id)
 	}
 
 	// The IPv6 entry goes first, so that a part that is left can still be found by the ID of the filter.
 	for i := len(ids) - 1; i >= 0; i-- {
-		if f.NdisApi.DeleteStaticFilterById(ids[i]) == nil {
+		deleteErr := f.NdisApi.DeleteStaticFilterById(ids[i])
+		if deleteErr == nil {
 			continue
 		}
 		// It may be gone already, for example because its process has exited.
 		if table, err = f.readTable(); err != nil || countID(table, ids[i]) > 0 {
-			return false
+			return fmt.Errorf("failed to remove the filter: %w", deleteErr)
 		}
 	}
-	return true
+	return nil
 }
 
 // RemoveFilter removes a filter at the specified position in the filter list. It also succeeds if the
@@ -239,32 +267,33 @@ func (f *StaticFilters) removeEntries(entries []A.StaticFilter) bool {
 //
 // The driver cannot check a filter and remove it in one step. If another application replaces the filter with one
 // that has the same ID in between, that one is removed.
-func (f *StaticFilters) RemoveFilter(position int) bool {
+func (f *StaticFilters) RemoveFilter(position int) error {
 	if position < 0 || position >= len(f.Filters) {
-		return false
+		return errInvalidPosition
 	}
 
-	if !f.removeEntries(f.Filters[position].entries) {
-		return false
+	if err := f.removeEntries(f.Filters[position].entries); err != nil {
+		return err
 	}
 	f.Filters = append(f.Filters[:position], f.Filters[position+1:]...)
-	return true
+	return nil
 }
 
 // RemoveFilterById removes the filter with the given UniqueFilterID. The filter does not have to be in the list,
 // for example if it was added before the application was restarted. The ID is all that identifies it then, so it
-// must not be used by other applications. Like RemoveFilter, it fails if several filters in the driver have it.
+// must not be used by other applications. Like RemoveFilter, it fails if several filters in the driver have it. It
+// returns ErrFilterNotFound if neither the driver nor the list has a filter with this ID.
 //
 // The IPv6 entry of a filter that applies to both IP versions is only removed if it matches the other entry. If
 // it is the only one left, it has to be removed by its own ID, which is the one of the filter with the highest bit
 // set.
-func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
+func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) error {
 	if uniqueFilterID == 0 {
-		return false
+		return ErrFilterNotFound
 	}
 	table, err := f.readTable()
 	if err != nil {
-		return false
+		return err
 	}
 	entries := entriesByID(table, uniqueFilterID)
 
@@ -295,11 +324,14 @@ func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
 	} else {
 		removed = entries
 	}
-	if len(removed) == 0 && len(left) == len(f.Filters) || !f.removeEntries(removed) {
-		return false
+	if len(removed) == 0 && len(left) == len(f.Filters) {
+		return ErrFilterNotFound
+	}
+	if err := f.removeEntries(removed); err != nil {
+		return err
 	}
 	f.Filters = left
-	return true
+	return nil
 }
 
 // entriesByID returns the entry with the given unique ID, followed by the IPv6 entry that belongs to it.
@@ -324,14 +356,22 @@ func entriesByID(table *A.StaticFilterTable, id uint64) []A.StaticFilter {
 }
 
 // RemoveFiltersIf removes filters from the list based on a predicate. Filters that RemoveFilter fails to
-// remove stay in the list.
-func (f *StaticFilters) RemoveFiltersIf(predicate func(*Filter) bool) {
+// remove stay in the list. It goes through all filters and returns the first error.
+func (f *StaticFilters) RemoveFiltersIf(predicate func(*Filter) bool) error {
+	var firstErr error
 	for i := 0; i < len(f.Filters); {
-		// RemoveFilter shifts the following filters, so the index only advances if nothing was removed.
-		if !predicate(&f.Filters[i]) || !f.RemoveFilter(i) {
-			i++
+		if predicate(&f.Filters[i]) {
+			err := f.RemoveFilter(i)
+			if err == nil {
+				continue // the following filters have moved up
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
+		i++
 	}
+	return firstErr
 }
 
 // Contains checks if a filter is present in the list.
@@ -349,7 +389,7 @@ func (f *StaticFilters) Contains(filter *Filter) bool {
 func (f *StaticFilters) Sync() error {
 	table, err := f.readTable()
 	if err != nil {
-		return fmt.Errorf("failed to get the filter table: %v", err)
+		return err
 	}
 	filters := make([]Filter, 0, len(f.Filters))
 	for i, entries := range f.locate(table) {
@@ -470,7 +510,7 @@ func claimedIDs(id uint64, entries int) []uint64 {
 func (f *StaticFilters) LoadTable() (*A.StaticFilterTable, error) {
 	table, err := f.readTable()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get the filter table: %v", err)
+		return nil, err
 	}
 
 	// Rebuild the filters list.
@@ -495,20 +535,20 @@ func (f *StaticFilters) readTable() (*A.StaticFilterTable, error) {
 	for spare := uint32(16); spare <= 4096; spare *= 4 {
 		tableSize, err := f.GetPacketFilterTableSize()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to get the filter table: %w", err)
 		}
 		if tableSize == 0 {
 			return &A.StaticFilterTable{}, nil
 		}
 		table, err := f.GetPacketFilterTable(tableSize + spare)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to get the filter table: %w", err)
 		}
 		if table.TableSize < tableSize+spare {
 			return table, nil
 		}
 	}
-	return nil, errors.New("the filter table keeps growing")
+	return nil, errors.New("failed to get the filter table: it keeps growing")
 }
 
 // locate returns the indexes of the entries of each filter in a table read from the driver.
@@ -719,6 +759,11 @@ const (
 )
 
 var (
+	errInvalidPosition  = errors.New("filter position is out of range")
+	errNoID             = errors.New("the filter has no unique ID in the driver")
+	errAmbiguousID      = errors.New("several filters in the driver have this unique ID")
+	errDifferentOrder   = errors.New("the driver has the filters in a different order than the list")
+	errTableChanges     = errors.New("the filter table was changed during the insertion")
 	errInvalidAddress   = errors.New("invalid address or mask")
 	errMixedVersions    = errors.New("source and destination addresses are of different IP versions")
 	errDuplicateID      = errors.New("unique filter ID is already in use")

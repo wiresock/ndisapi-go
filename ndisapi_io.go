@@ -72,11 +72,10 @@ func (a *NdisApi) SendPacketToAdapter(packet *EtherRequest) error {
 
 // ReadPacket reads a packet from the Windows Packet Filter driver.
 //
-// Note that the result is inverted compared to the native API and to ReadPacketsUnsorted: it is
-// false when a packet was read, and true when the request failed or no packet was available.
-func (a *NdisApi) ReadPacket(packet *EtherRequest) bool {
+// It returns nil when a packet was read. The driver also fails the request if no packet is available.
+func (a *NdisApi) ReadPacket(packet *EtherRequest) error {
 	size := uint32(unsafe.Sizeof(EtherRequest{}))
-	err := a.DeviceIoControl(
+	return a.DeviceIoControl(
 		IOCTL_NDISRD_READ_PACKET,
 		unsafe.Pointer(packet),
 		size,
@@ -85,8 +84,6 @@ func (a *NdisApi) ReadPacket(packet *EtherRequest) bool {
 		nil,
 		nil,
 	)
-
-	return err != nil
 }
 
 // SendPacketsToMstcp sends multiple packets to the Microsoft TCP/IP stack.
@@ -128,12 +125,11 @@ func (a *NdisApi) SendPacketsToAdapter(packet *EtherMultiRequest) error {
 // ReadPackets reads up to PacketsNumber packets from the network adapter and stores the number of
 // packets read in PacketsSuccess.
 //
-// Note that the result is inverted compared to the native API and to ReadPacketsUnsorted: it is
-// false when packets were read, and true when the request failed or no packet was available.
-func (a *NdisApi) ReadPackets(packet *EtherMultiRequest) bool {
+// It returns nil when packets were read. The driver also fails the request if no packet is available.
+func (a *NdisApi) ReadPackets(packet *EtherMultiRequest) error {
 	size, err := multiRequestSize(packet)
 	if err != nil {
-		return true
+		return err
 	}
 
 	packet.PacketsSuccess = 0
@@ -147,10 +143,12 @@ func (a *NdisApi) ReadPackets(packet *EtherMultiRequest) bool {
 		nil,
 	)
 
-	if err != nil || packet.PacketsSuccess > packet.PacketsNumber {
+	if err == nil && packet.PacketsSuccess > packet.PacketsNumber {
+		err = windows.ERROR_INVALID_DATA
+	}
+	if err != nil {
 		packet.PacketsSuccess = 0
-		return true
 	}
 
-	return false
+	return err
 }

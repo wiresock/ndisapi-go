@@ -157,15 +157,19 @@ func TestMultiPacketRequestsSendOnlyUsedEntries(t *testing.T) {
 		if err := api.SendPacketsToMstcp(request); err != nil || gotSize != want {
 			t.Errorf("SendPacketsToMstcp(%d): size %d, want %d, err %v", n, gotSize, want, err)
 		}
-		if failed := api.ReadPackets(request); failed != (n < 2) || gotSize != want {
-			t.Errorf("ReadPackets(%d): failed %v, size %d, want %d", n, failed, gotSize, want)
+		var wantErr error
+		if n < 2 {
+			wantErr = windows.ERROR_INVALID_DATA // the fake driver claims to have read two packets
+		}
+		if err := api.ReadPackets(request); err != wantErr || gotSize != want {
+			t.Errorf("ReadPackets(%d): size %d, want %d, err %v, want %v", n, gotSize, want, err, wantErr)
 		}
 	}
 
 	calls = 0
 	for _, n := range []uint32{0, MaximumPacketBlock + 1} {
 		request := &EtherMultiRequest{PacketsNumber: n}
-		if api.SendPacketsToAdapter(request) == nil || api.SendPacketsToMstcp(request) == nil || !api.ReadPackets(request) {
+		if api.SendPacketsToAdapter(request) == nil || api.SendPacketsToMstcp(request) == nil || api.ReadPackets(request) == nil {
 			t.Errorf("request with %d packets was accepted", n)
 		}
 	}

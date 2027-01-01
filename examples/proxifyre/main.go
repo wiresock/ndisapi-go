@@ -42,7 +42,9 @@ func main() {
 	}
 
 	// close the router
-	router.Close()
+	if err := router.Close(); err != nil {
+		log.Printf("Failed to close the router: %v", err)
+	}
 	api.Close()
 }
 

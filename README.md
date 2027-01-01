@@ -49,6 +49,8 @@ Add `/v2` to the import paths, for example `github.com/wiresock/ndisapi-go/v2/dr
 - `GetIntermediateBufferPoolSize` returns `(uint32, error)`.
 - `NetworkAdapter.Close` and the `FilterNetworkAdapter`, `UnfilterNetworkAdapter` and `UpdateAdaptersFilterState` methods of the multi-interface filter return an error.
 - A packet filter keeps running if its `Close` returns an error.
+- `AddFilterFront`, `AddFilterBack`, `InsertFilter` and `RemoveFilter` of `driver.StaticFilters` return an error instead of a `bool`. `StaticFilters.Close` and `RemoveFiltersIf` return an error as well.
+- `ReadPacket` and `ReadPackets` return an error instead of a `bool`, which was `true` on failure. The error is `nil` if packets were read.
 - `UniqueFilterID` and `ProcessID` are new in `driver.Filter`. `UniqueFilterID` must be unique among all filters in the driver, and its highest bit must not be set.
 - A `driver.Filter` that only sets the protocol applies to both IPv4 and IPv6.
 - `StaticFilters.LoadTable` returns an empty table instead of an error if the driver has no filters.
@@ -114,11 +116,13 @@ func main() {
 	}
 
 	// Allocate a packet filter
-	staticFilter.AddFilterBack(&driver.Filter{
+	if err := staticFilter.AddFilterBack(&driver.Filter{
 		AdapterHandle: ndisapi.Handle{}, // empty handle applies to all adapters
 		Action:        ndisapi.FilterActionPass,
 		SourceAddress: net.IPNet{IP: net.ParseIP("192.168.1.100"), Mask: net.CIDRMask(0, 32)},
-	})
+	}); err != nil {
+		log.Panic(fmt.Errorf("failed to add static filter: %v", err))
+	}
 
 	fmt.Printf("\n\nPacket filtering is started...\nPress Ctrl+C to stop.\n\n")
 	if err := filter.StartFilter(); err != nil {
@@ -144,7 +148,7 @@ func main() {
 - The driver removes a filter with a `ProcessID` when that process exits. Call `StaticFilters.Sync` to drop such filters from the Go list. Adding, inserting and removing other filters works without it.
 - `LoadTable` followed by `StoreTable` keeps all conditions, including those that a `driver.Filter` cannot express, such as address ranges, TCP flags and ICMP types.
 - Filters are removed by their unique ID, which this library gives to every filter it stores. `RemoveFilter` fails for loaded filters of other applications that have no ID. Call `StoreTable` first to store them with one.
-- A `UniqueFilterID` must be unique among all filters in the driver, including those of other applications. Adding a filter with an ID that is in use fails. An application can remove its filters with `RemoveFilterById` after a restart, before it adds them again.
+- A `UniqueFilterID` must be unique among all filters in the driver, including those of other applications. Adding a filter with an ID that is in use fails. An application can remove its filters with `RemoveFilterById` after a restart, before it adds them again. This returns `driver.ErrFilterNotFound` if the driver has no such filter.
 - If another application adds a filter with the same ID later, `RemoveFilter` and `RemoveFilterById` fail, because the driver would remove both filters. To remove yours, call `LoadTable` and `StoreTable`, which gives every filter an ID of its own, find your filter in `Filters` by its conditions, and pass its position to `RemoveFilter`. Do not use `RemoveFilterById` in this case, because the other filter may be the one that has kept the ID.
 - Before a filter is removed, its conditions are compared with what the driver has under its ID. The driver cannot do both in one step, so a filter that another application adds with the same ID at this very moment may be removed instead.
 

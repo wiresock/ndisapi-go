@@ -308,13 +308,16 @@ func NewSocksLocalRouter(api *A.NdisApi, debug bool) (*SocksLocalRouter, error) 
 	}
 
 	// Add the ICMP filter to the static filters list and apply all filters
-	staticFilter.AddFilterBack(&D.Filter{
+	err = staticFilter.AddFilterBack(&D.Filter{
 		Action:             A.FilterActionPass,
 		Direction:          D.PacketDirectionBoth,
 		SourceAddress:      net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
 		DestinationAddress: net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
 		Protocol:           1, // ICMP protocol
 	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to add the ICMP filter: %v", err)
+	}
 
 	socksLocalRouter.staticFilter = staticFilter
 
@@ -325,7 +328,7 @@ func NewSocksLocalRouter(api *A.NdisApi, debug bool) (*SocksLocalRouter, error) 
 func (s *SocksLocalRouter) Close() error {
 	s.Stop()
 	if s.staticFilter != nil {
-		s.staticFilter.Close()
+		return s.staticFilter.Close()
 	}
 	return nil
 }
@@ -428,41 +431,44 @@ func (s *SocksLocalRouter) AddSocks5Proxy(endpoint *string) (int, error) {
 	// These filters are used to decide which packets to pass or drop
 	// They are configured to match packets based on their source/destination IP and port numbers
 	// and their protocol (TCP or UDP)
-	s.staticFilter.AddFilterBack(&D.Filter{
-		Action:             A.FilterActionPass,
-		Direction:          D.PacketDirectionOut,
-		SourceAddress:      net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
-		DestinationAddress: net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
-		Protocol:           syscall.IPPROTO_TCP,
-		DestinationPort:    [2]uint16{uint16(endpointPort), uint16(endpointPort)},
-	})
-
-	s.staticFilter.AddFilterBack(&D.Filter{
-		Action:             A.FilterActionPass,
-		Direction:          D.PacketDirectionIn,
-		SourceAddress:      net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
-		DestinationAddress: net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
-		Protocol:           syscall.IPPROTO_TCP,
-		SourcePort:         [2]uint16{uint16(endpointPort), uint16(endpointPort)},
-	})
-
-	s.staticFilter.AddFilterBack(&D.Filter{
-		Action:             A.FilterActionPass,
-		Direction:          D.PacketDirectionOut,
-		SourceAddress:      net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
-		DestinationAddress: net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
-		Protocol:           syscall.IPPROTO_UDP,
-		DestinationPort:    [2]uint16{uint16(endpointPort), uint16(endpointPort)},
-	})
-
-	s.staticFilter.AddFilterBack(&D.Filter{
-		Action:             A.FilterActionPass,
-		Direction:          D.PacketDirectionIn,
-		SourceAddress:      net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
-		DestinationAddress: net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
-		Protocol:           syscall.IPPROTO_UDP,
-		SourcePort:         [2]uint16{uint16(endpointPort), uint16(endpointPort)},
-	})
+	for _, filter := range []*D.Filter{
+		{
+			Action:             A.FilterActionPass,
+			Direction:          D.PacketDirectionOut,
+			SourceAddress:      net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			DestinationAddress: net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
+			Protocol:           syscall.IPPROTO_TCP,
+			DestinationPort:    [2]uint16{uint16(endpointPort), uint16(endpointPort)},
+		},
+		{
+			Action:             A.FilterActionPass,
+			Direction:          D.PacketDirectionIn,
+			SourceAddress:      net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
+			DestinationAddress: net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			Protocol:           syscall.IPPROTO_TCP,
+			SourcePort:         [2]uint16{uint16(endpointPort), uint16(endpointPort)},
+		},
+		{
+			Action:             A.FilterActionPass,
+			Direction:          D.PacketDirectionOut,
+			SourceAddress:      net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			DestinationAddress: net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
+			Protocol:           syscall.IPPROTO_UDP,
+			DestinationPort:    [2]uint16{uint16(endpointPort), uint16(endpointPort)},
+		},
+		{
+			Action:             A.FilterActionPass,
+			Direction:          D.PacketDirectionIn,
+			SourceAddress:      net.IPNet{IP: endpointIP.IP, Mask: net.CIDRMask(32, 32)},
+			DestinationAddress: net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			Protocol:           syscall.IPPROTO_UDP,
+			SourcePort:         [2]uint16{uint16(endpointPort), uint16(endpointPort)},
+		},
+	} {
+		if err := s.staticFilter.AddFilterBack(filter); err != nil {
+			return -1, fmt.Errorf("failed to add a static filter for %s: %v", dialer.ProxyAddress, err)
+		}
+	}
 
 	// Create and add new transparent proxy
 	transparentProxy := NewTransparentProxy(0, dialer,

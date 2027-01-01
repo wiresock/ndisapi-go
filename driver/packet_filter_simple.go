@@ -182,7 +182,7 @@ func (f *SimplePacketFilter) filterWorkingThread(ctx context.Context) {
 		}
 
 		for ctx.Err() == nil {
-			if f.ReadPackets(readRequest) {
+			if f.ReadPackets(readRequest) != nil {
 				break
 			}
 

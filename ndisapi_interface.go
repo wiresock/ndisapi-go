@@ -48,10 +48,10 @@ type NdisApiFastIO interface {
 type NdisApiIO interface {
 	SendPacketToMstcp(packet *EtherRequest) error
 	SendPacketToAdapter(packet *EtherRequest) error
-	ReadPacket(packet *EtherRequest) bool
+	ReadPacket(packet *EtherRequest) error
 	SendPacketsToMstcp(packet *EtherMultiRequest) error
 	SendPacketsToAdapter(packet *EtherMultiRequest) error
-	ReadPackets(packet *EtherMultiRequest) bool
+	ReadPackets(packet *EtherMultiRequest) error
 }
 
 type NdisApiStaticFilters interface {

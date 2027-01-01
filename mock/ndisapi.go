@@ -433,10 +433,10 @@ func (mr *MockNdisApiInterfaceMockRecorder) IsWindows10OrGreater() *gomock.Call 
 }
 
 // ReadPacket mocks base method.
-func (m *MockNdisApiInterface) ReadPacket(packet *ndisapi_go.EtherRequest) bool {
+func (m *MockNdisApiInterface) ReadPacket(packet *ndisapi_go.EtherRequest) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ReadPacket", packet)
-	ret0, _ := ret[0].(bool)
+	ret0, _ := ret[0].(error)
 	return ret0
 }
 
@@ -447,10 +447,10 @@ func (mr *MockNdisApiInterfaceMockRecorder) ReadPacket(packet interface{}) *gomo
 }
 
 // ReadPackets mocks base method.
-func (m *MockNdisApiInterface) ReadPackets(packet *ndisapi_go.EtherMultiRequest) bool {
+func (m *MockNdisApiInterface) ReadPackets(packet *ndisapi_go.EtherMultiRequest) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ReadPackets", packet)
-	ret0, _ := ret[0].(bool)
+	ret0, _ := ret[0].(error)
 	return ret0
 }
 
@@ -923,10 +923,10 @@ func (m *MockNdisApiIO) EXPECT() *MockNdisApiIOMockRecorder {
 }
 
 // ReadPacket mocks base method.
-func (m *MockNdisApiIO) ReadPacket(packet *ndisapi_go.EtherRequest) bool {
+func (m *MockNdisApiIO) ReadPacket(packet *ndisapi_go.EtherRequest) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ReadPacket", packet)
-	ret0, _ := ret[0].(bool)
+	ret0, _ := ret[0].(error)
 	return ret0
 }
 
@@ -937,10 +937,10 @@ func (mr *MockNdisApiIOMockRecorder) ReadPacket(packet interface{}) *gomock.Call
 }
 
 // ReadPackets mocks base method.
-func (m *MockNdisApiIO) ReadPackets(packet *ndisapi_go.EtherMultiRequest) bool {
+func (m *MockNdisApiIO) ReadPackets(packet *ndisapi_go.EtherMultiRequest) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ReadPackets", packet)
-	ret0, _ := ret[0].(bool)
+	ret0, _ := ret[0].(error)
 	return ret0
 }
 

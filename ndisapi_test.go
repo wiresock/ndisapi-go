@@ -284,10 +284,10 @@ func TestNdisApi_ReadPacket(t *testing.T) {
 
 	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
 	packet := &ndisapi.EtherRequest{}
-	mockNdis.EXPECT().ReadPacket(packet).Return(true)
+	mockNdis.EXPECT().ReadPacket(packet).Return(nil)
 
-	result := mockNdis.ReadPacket(packet)
-	assert.True(t, result)
+	err := mockNdis.ReadPacket(packet)
+	assert.NoError(t, err)
 }
 
 func TestNdisApi_SendPacketsToMstcp(t *testing.T) {
@@ -320,10 +320,10 @@ func TestNdisApi_ReadPackets(t *testing.T) {
 
 	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
 	packet := &ndisapi.EtherMultiRequest{}
-	mockNdis.EXPECT().ReadPackets(packet).Return(true)
+	mockNdis.EXPECT().ReadPackets(packet).Return(nil)
 
-	result := mockNdis.ReadPackets(packet)
-	assert.True(t, result)
+	err := mockNdis.ReadPackets(packet)
+	assert.NoError(t, err)
 }
 
 func TestNdisApi_SetPacketFilterTable(t *testing.T) {
