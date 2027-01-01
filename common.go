@@ -103,7 +103,7 @@ type IntermediateBuffer struct {
 	Length             uint32
 	Flags              uint32 // NDIS_PACKET flags
 	M8021q             uint32 // 802.1q tag
-	FilterID           uint32
+	FilterID           uint32 // index of the matching static filter in the driver table, 0xFFFFFFFF if none (as seen with driver 3.8.4)
 	Reserved           [4]uint32
 	Buffer             [MAX_ETHER_FRAME]byte
 }

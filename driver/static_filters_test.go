@@ -109,7 +109,7 @@ type filterTable struct {
 	onCall   func(code uint32) error
 
 	failDeleteID    uint64 // the entry with this ID cannot be deleted
-	refuseDuplicate bool   // entries with an ID in use are refused, which the driver is not documented to do
+	refuseDuplicate bool   // entries with an ID in use are refused, unlike in driver 3.8.4
 
 	// afterRead runs after the table was read, for example to let a process exit at that moment.
 	afterRead func()
@@ -166,7 +166,17 @@ func (d *filterTable) install(t *testing.T) *StaticFilters {
 			if d.failDeleteID != 0 && id == d.failDeleteID {
 				return windows.ERROR_GEN_FAILURE
 			}
-			return remove(findEntry(&A.StaticFilterTable{StaticFilters: d.entries}, id))
+			// As in driver 3.8.4, this removes every entry with the ID, and fails like this if there is none.
+			var left []A.StaticFilter
+			for i := range d.entries {
+				if d.entries[i].ValidFields&A.FILTER_ID_VALID == 0 || d.entries[i].UniqueFilterID != id {
+					left = append(left, d.entries[i])
+				}
+			}
+			if len(left) == len(d.entries) {
+				return windows.ERROR_GEN_FAILURE
+			}
+			d.entries = left
 		case A.IOCTL_NDISRD_RESET_PACKET_FILTERS:
 			d.entries = nil
 			d.resets++

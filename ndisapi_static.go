@@ -706,7 +706,8 @@ func (a *NdisApi) RemoveStaticFilter(index uint32) error {
 }
 
 // DeleteStaticFilterById removes the static filter with the given UniqueFilterID. It requires version
-// 3.7.1 or later of the driver.
+// 3.7.1 or later of the driver. The driver accepts several filters with the same ID, and this removes all of
+// them. It fails with ERROR_GEN_FAILURE if there is none (both as seen with driver 3.8.4).
 func (a *NdisApi) DeleteStaticFilterById(uniqueFilterID uint64) error {
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_DELETE_FILTER_BY_ID,
