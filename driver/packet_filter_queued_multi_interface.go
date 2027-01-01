@@ -163,7 +163,7 @@ func (f *QueuedMultiInterfacePacketFilter) restoreAdapters(matches func(*N.Netwo
 		if !matches(adapter) {
 			continue
 		}
-		if err := restoreAdapter(f.NdisApi, adapter); err == nil {
+		if err := restoreAdapter(adapter); err == nil {
 			delete(f.activeAdapters, handle)
 		} else if firstErr == nil {
 			firstErr = err

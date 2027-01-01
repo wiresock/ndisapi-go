@@ -163,7 +163,7 @@ func (f *QueuedPacketFilter) Close() error {
 	}
 
 	adapter := f.networkInterfaces[f.adapter]
-	if err := restoreAdapter(f.NdisApi, adapter); err != nil {
+	if err := restoreAdapter(adapter); err != nil {
 		f.filterState.store(FilterStateRunning)
 		return err
 	}

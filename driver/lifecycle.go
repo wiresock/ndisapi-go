@@ -21,6 +21,7 @@ var (
 	errNotRunning     = errors.New("filter is not running")
 	errInvalidAdapter = errors.New("adapter index is out of range")
 	errNoAdapters     = errors.New("no network adapters to filter")
+	errReassigned     = errors.New("the adapter is gone and its handle belongs to another one")
 )
 
 // The filter state is shared by the caller and the worker goroutines, so it must only be accessed
@@ -70,9 +71,30 @@ func newNetworkInterfaces(api *A.NdisApi, adapters *A.TcpAdapterList, packetEven
 // restoreAdapter has succeeded. If it fails, the filter keeps running, so there is nothing else to clean up
 // and Close can simply be called again.
 
+// checkHandle reports whether the driver still lists an adapter. It returns errReassigned if the driver has
+// given the handle to another adapter since, which must not be changed.
+func checkHandle(adapter *N.NetworkAdapter) (listed bool, err error) {
+	adapters, err := adapter.API.GetTcpipBoundAdaptersInfo()
+	if err != nil {
+		return false, err
+	}
+	for i, name := range adapterNames(adapters) {
+		if adapters.AdapterHandle[i] == adapter.GetAdapter() {
+			if name != adapter.InternalName {
+				return false, errReassigned
+			}
+			listed = true
+		}
+	}
+	return listed, nil
+}
+
 // activateAdapter switches an adapter to the tunnel mode.
 func activateAdapter(adapter *N.NetworkAdapter, mode uint32) error {
-	err := adapter.SetPacketEvent()
+	_, err := checkHandle(adapter)
+	if err == nil {
+		err = adapter.SetPacketEvent()
+	}
 	if err == nil {
 		if err = adapter.SetMode(mode); err != nil && adapter.CurrentMode.Flags == 0 {
 			_ = adapter.ResetPacketEvent() // harmless if this fails, as no packets are queued without the mode
@@ -86,20 +108,13 @@ func activateAdapter(adapter *N.NetworkAdapter, mode uint32) error {
 
 // restoreAdapter switches an adapter back to its original mode and drops the packets still queued for it.
 // It returns nil if the adapter does not exist any more, as there is nothing left to restore then.
-func restoreAdapter(api *A.NdisApi, adapter *N.NetworkAdapter) error {
-	// The driver may have given the handle to another adapter since, which must not be changed.
-	adapters, err := api.GetTcpipBoundAdaptersInfo()
+func restoreAdapter(adapter *N.NetworkAdapter) error {
+	listed, err := checkHandle(adapter)
+	if err == errReassigned {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("failed to restore adapter %s: %v", adapter.InternalName, err)
-	}
-	listed := false
-	for i, name := range adapterNames(adapters) {
-		if adapters.AdapterHandle[i] == adapter.GetAdapter() {
-			if name != adapter.InternalName {
-				return nil
-			}
-			listed = true
-		}
 	}
 
 	// An adapter that is not listed may just have lost its TCP/IP binding, so it is worth a try.

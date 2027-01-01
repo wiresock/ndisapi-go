@@ -407,6 +407,36 @@ func TestFiltersLeaveReassignedHandleAlone(t *testing.T) {
 	})
 }
 
+// The same applies if the handle was given to another adapter before the filter is started.
+func TestFiltersDoNotStartOnReassignedHandle(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		const event = windows.Handle(0x1234) // of whoever uses the other adapter
+		d.setAdapters("another0", "adapter1")
+		d.Lock()
+		d.events[testAdapter] = event
+		d.Unlock()
+		if filter.start() == nil {
+			t.Error("filter was started on another adapter")
+			closeInTime(t, filter)
+		}
+		d.expectModes(t, 0)
+		if d.event(testAdapter) != event || d.flushCount(testAdapter) != 0 {
+			t.Error("the other adapter was changed")
+		}
+		if filter.GetFilterState() != FilterStateStopped {
+			t.Error("filter is not stopped")
+		}
+
+		d.setAdapters("adapter0", "adapter1")
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.expectModes(t, tunnelMode)
+		closeInTime(t, filter)
+		d.expectModes(t, 0)
+	})
+}
+
 // There is nothing to restore if the adapter is gone, so this must not prevent closing the filter.
 func TestFiltersCloseWithoutAdapter(t *testing.T) {
 	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {

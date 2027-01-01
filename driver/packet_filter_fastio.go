@@ -186,6 +186,10 @@ func (f *FastIOPacketFilter) StartFilter(adapterIdx int) error {
 
 	f.adapter = adapterIdx
 
+	if _, err := checkHandle(f.networkInterfaces[f.adapter]); err != nil {
+		f.filterState.store(FilterStateStopped)
+		return err
+	}
 	if err := f.initFilter(); err != nil {
 		if f.waitOnPoll {
 			_ = f.networkInterfaces[f.adapter].ResetPacketEvent()
@@ -221,7 +225,7 @@ func (f *FastIOPacketFilter) Close() error {
 	}
 
 	adapter := f.networkInterfaces[f.adapter]
-	if err := restoreAdapter(f.NdisApi, adapter); err != nil {
+	if err := restoreAdapter(adapter); err != nil {
 		f.filterState.store(FilterStateRunning)
 		return err
 	}
