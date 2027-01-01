@@ -1081,3 +1081,39 @@ func TestStaticFiltersUnderRandomFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveFilterByIdAfterFailedStore(t *testing.T) {
+	table := &filterTable{}
+	f := table.install(t)
+	first, second := numbered(1), numbered(2)
+	first.UniqueFilterID, second.UniqueFilterID = 10, 20
+	addAll(t, f, first, second)
+	// The attempted edit swaps two IDs and leaves both unique.
+	f.Filters[0].UniqueFilterID, f.Filters[1].UniqueFilterID = 20, 10
+	table.failCode = A.IOCTL_NDISRD_SET_PACKET_FILTERS
+	if f.StoreTable() == nil {
+		t.Fatal("expected failed StoreTable")
+	}
+	table.failCode = 0
+	table.expect(t, 1, 2)
+	removed := f.RemoveFilterById(10)
+	t.Logf("RemoveFilterById(10) returned %v", removed)
+	if len(table.entries) == 0 || table.entries[len(table.entries)-1].UniqueFilterID != 20 {
+		t.Fatalf("unrelated ID 20 was deleted, remaining driver entries=%d", len(table.entries))
+	}
+}
+
+func TestRemoveFilterByIdIgnoredIDField(t *testing.T) {
+	unused := foreignWithID(1, 77)
+	unused.ValidFields &^= A.FILTER_ID_VALID
+	table := &filterTable{entries: []A.StaticFilter{unused, foreignWithID(2, 77)}}
+	f := table.install(t)
+	if _, err := f.LoadTable(); err != nil {
+		t.Fatal(err)
+	}
+	if !f.RemoveFilterById(77) {
+		t.Error("unused raw field blocked removal of the only rule with ID 77")
+	}
+	table.expect(t, 1)
+	f.expect(t, 1)
+}

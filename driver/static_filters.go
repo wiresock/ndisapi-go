@@ -274,9 +274,9 @@ func (f *StaticFilters) RemoveFilterById(uniqueFilterID uint64) bool {
 	for i := range f.Filters {
 		filter := &f.Filters[i]
 		// A generated ID is only known from the driver entries.
-		hasID, isCompanion := filter.UniqueFilterID == uniqueFilterID, false
+		hasID, isCompanion := len(filter.entries) == 0 && filter.UniqueFilterID == uniqueFilterID, false
 		for j := range filter.entries {
-			hasID = hasID || filter.entries[j].UniqueFilterID == uniqueFilterID
+			hasID = hasID || filter.entries[j].ValidFields&A.FILTER_ID_VALID != 0 && filter.entries[j].UniqueFilterID == uniqueFilterID
 			// It is a filter of its own if the table was loaded without the first entry next to it.
 			isCompanion = isCompanion || len(entries) > 1 && filter.entries[j] == entries[1]
 		}
