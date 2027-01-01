@@ -712,6 +712,71 @@ func TestMultiFilterRetriesFailedCleanup(t *testing.T) {
 	}
 }
 
+// An adapter in the filter list that is not filtered must be reported and tried again, whatever has failed.
+func TestMultiFilterReportsAdapterThatIsNotFiltered(t *testing.T) {
+	added := A.Handle{'1'}
+	for _, code := range []uint32{A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.IOCTL_NDISRD_SET_EVENT, A.IOCTL_NDISRD_GET_TCPIP_INTERFACES} {
+		for name, retry := range map[string]func(*QueuedMultiInterfacePacketFilter) error{
+			"filter": func(f *QueuedMultiInterfacePacketFilter) error { return f.FilterNetworkAdapter("adapter1") },
+			"update": func(f *QueuedMultiInterfacePacketFilter) error { return f.UpdateAdaptersFilterState() },
+			"start": func(f *QueuedMultiInterfacePacketFilter) error {
+				if f.GetFilterState() == FilterStateRunning {
+					if err := f.Close(); err != nil {
+						return err
+					}
+				}
+				return f.StartFilter(0)
+			},
+			"monitor": nil,
+		} {
+			for _, missed := range []bool{false, true} { // whether the change was not handled at all yet
+				d := newFakeDriver(t, "adapter0")
+				filter := newMultiFilter(t, d)
+				if err := filter.StartFilter(0); err != nil {
+					t.Fatal(err)
+				}
+				if err := filter.FilterNetworkAdapter("adapter1"); err != nil {
+					t.Fatal(err)
+				}
+				d.setAdapters("adapter0", "adapter1")
+				failAdapter := added
+				if code == A.IOCTL_NDISRD_GET_TCPIP_INTERFACES {
+					failAdapter = A.Handle{}
+				}
+				d.fail(code, failAdapter)
+				if retry == nil {
+					if err := filter.adapterEvent.Signal(); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(20 * time.Millisecond)
+				} else {
+					if !missed && filter.onNetworkAdapterChange() == nil {
+						t.Errorf("%s, %#x: failed change was not reported", name, code)
+					}
+					if retry(filter) == nil {
+						t.Errorf("%s, %#x: failure was not reported", name, code)
+					}
+				}
+				if d.mode(added) != 0 {
+					t.Fatalf("%s, %#x: the adapter is filtered", name, code)
+				}
+				d.fail(0, A.Handle{})
+				if retry == nil {
+					eventually(t, "the adapter is filtered", func() bool { return d.mode(added) == tunnelMode })
+				} else if err := retry(filter); err != nil {
+					t.Errorf("%s, %#x: %v", name, code, err)
+				}
+				d.expectModes(t, tunnelMode, tunnelMode)
+				if got := filter.GetFilteredAdapters(); len(got) != 2 {
+					t.Errorf("%s, %#x: filtered adapters = %v", name, code, got)
+				}
+				closeInTime(t, filter)
+				d.expectModes(t, 0, 0)
+			}
+		}
+	}
+}
+
 func TestMultiFilterStartFailsWithoutBlockingTraffic(t *testing.T) {
 	d := newFakeDriver(t, "adapter0", "adapter1")
 	filter := newMultiFilter(t, d)
@@ -870,6 +935,10 @@ func TestMultiFilterUnderRandomFailures(t *testing.T) {
 				handle := A.Handle{'0' + byte(i)}
 				if d.mode(handle) != 0 && (!running || d.event(handle) == 0) {
 					t.Fatalf("seed %d, step %d, operation %d: %s is blocked", seed, step, operation, names[i])
+				}
+				if err == nil && running && (operation <= 1 || operation == 4 || operation == 2 && names[i] == name) && containsName(listed, names[i]) &&
+					containsName(filter.GetFilteredAdapters(), names[i]) && d.mode(handle) == 0 {
+					t.Fatalf("seed %d, step %d, operation %d: %s is not filtered", seed, step, operation, names[i])
 				}
 				if err == nil && (operation == 3 || operation == 4) && names[i] == name &&
 					d.mode(handle) != 0 && !containsName(filter.GetFilteredAdapters(), name) {

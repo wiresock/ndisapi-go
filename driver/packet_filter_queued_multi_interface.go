@@ -108,17 +108,32 @@ func NewQueuedMultiInterfacePacketFilter(ctx context.Context, api *A.NdisApi, ad
 	return filter, nil
 }
 
-// UpdateAdaptersFilterState applies the filter list to the network adapters. Adapters that this filter
-// does not use are left alone, because another filter may be using them. It also retries to restore the
-// adapters for which this has failed before.
+// UpdateAdaptersFilterState applies the filter list to the network adapters that are available now. Adapters that
+// this filter does not use are left alone, because another filter may be using them. It also retries to restore
+// the adapters for which this has failed before.
+//
+// It returns nil only if all available adapters in the list of a running filter are filtered.
 func (f *QueuedMultiInterfacePacketFilter) UpdateAdaptersFilterState() error {
 	f.Lock()
 	defer f.Unlock()
 	return f.updateAdapters()
 }
 
-// updateAdapters requires the lock to be held. It goes through all adapters and returns the first error.
+// updateAdapters queries the adapters and applies the filter list to them. It requires the lock to be held.
+//
+// It always queries the adapters, because the known ones may be outdated: an adapter change is handled in the
+// background, and this may not have happened yet or may have failed. Without the query, an adapter that should be
+// filtered could be missing without an error.
 func (f *QueuedMultiInterfacePacketFilter) updateAdapters() error {
+	err := f.refreshNetworkInterfaces()
+	if applyErr := f.applyFilterList(); err == nil {
+		err = applyErr
+	}
+	return err
+}
+
+// applyFilterList requires the lock to be held. It goes through all known adapters and returns the first error.
+func (f *QueuedMultiInterfacePacketFilter) applyFilterList() error {
 	var firstErr error
 	available := make(map[A.Handle]string)
 	for _, adapter := range f.networkInterfaces {
@@ -211,47 +226,60 @@ func (f *QueuedMultiInterfacePacketFilter) initFilter() {
 	}
 }
 
-// monitorAdapterChanges monitors network adapter changes.
+// monitorAdapterChanges monitors network adapter changes. If a change cannot be handled, it tries again for about a
+// minute, because nobody else would notice that an adapter is not filtered.
 func (f *QueuedMultiInterfacePacketFilter) monitorAdapterChanges() {
+	const firstDelay = 50 // in milliseconds
+	timeout, delay := uint32(windows.INFINITE), uint32(firstDelay)
 	for {
-		if _, err := f.adapterEvent.Wait(windows.INFINITE); err != nil {
+		event, err := f.adapterEvent.Wait(timeout)
+		if err != nil {
 			return
 		}
-		if err := f.adapterEvent.Reset(); err != nil {
-			return
+		if event == windows.WAIT_OBJECT_0 {
+			delay = firstDelay
+			if err := f.adapterEvent.Reset(); err != nil {
+				return
+			}
 		}
 		// Checked after the reset, which may have cleared the signal sent when the context was done.
 		if f.ctx.Err() != nil {
 			return
 		}
-		f.onNetworkAdapterChange()
+		timeout = windows.INFINITE
+		if f.onNetworkAdapterChange() != nil && delay < 30000 {
+			timeout = delay
+			delay *= 2
+		}
 	}
 }
 
 // onNetworkAdapterChange handles network adapter changes.
-func (f *QueuedMultiInterfacePacketFilter) onNetworkAdapterChange() {
+func (f *QueuedMultiInterfacePacketFilter) onNetworkAdapterChange() error {
 	f.Lock()
 	defer f.Unlock()
 
-	if err := f.refreshNetworkInterfaces(); err != nil {
-		fmt.Println("error initializing network interfaces:", err)
-		return
-	}
-
-	if err := f.updateAdapters(); err != nil {
+	err := f.updateAdapters()
+	if err != nil {
 		fmt.Println("error updating network interfaces:", err)
 	}
+	return err
 }
 
 // FilterNetworkAdapter adds the specified network adapter to the filter list. The adapter stays in the list
 // when the filter is closed. It does not have to exist yet: a running filter starts filtering it as soon as
-// it appears. An error means that the driver has refused to filter the adapter, which is not added then.
+// it appears. An error means that the driver has refused to filter the adapter or to list the adapters. The adapter
+// is not added then, but it stays in the list if it was there before. Call FilterNetworkAdapter again to retry.
 func (f *QueuedMultiInterfacePacketFilter) FilterNetworkAdapter(name string) error {
 	name = strings.TrimRight(name, "\x00") // may come as is from TcpAdapterList
 
 	f.Lock()
 	defer f.Unlock()
-	if f.filterState.load() == FilterStateRunning && !containsName(f.filterAdapterList, name) {
+	if f.filterState.load() == FilterStateRunning {
+		// Being in the list does not mean that the adapter is filtered, so this is done for a listed one as well.
+		if err := f.refreshNetworkInterfaces(); err != nil {
+			return fmt.Errorf("failed to filter adapter %s: %v", name, err)
+		}
 		for _, adapter := range f.networkInterfaces {
 			if adapter.InternalName != name {
 				continue
@@ -279,7 +307,9 @@ func (f *QueuedMultiInterfacePacketFilter) UnfilterNetworkAdapter(name string) e
 	return f.restoreAdapters(func(adapter *N.NetworkAdapter) bool { return adapter.InternalName == name })
 }
 
-// GetFilteredAdapters retrieves a list of currently filtered network adapters.
+// GetFilteredAdapters returns the names in the filter list. This includes adapters that do not exist at the moment,
+// and those that could not be filtered when they appeared. UpdateAdaptersFilterState tells if there are any of the
+// latter and tries them again.
 func (f *QueuedMultiInterfacePacketFilter) GetFilteredAdapters() []string {
 	f.Lock()
 	defer f.Unlock()
@@ -341,6 +371,10 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 	f.Lock()
 	defer f.Unlock()
 
+	// As in updateAdapters, an adapter that is not known must not be left out without an error.
+	if err := f.refreshNetworkInterfaces(); err != nil {
+		return err
+	}
 	filterAdapterList := append([]string(nil), f.configuredAdapters...)
 	for _, idx := range filterAdapterIdx {
 		if uint64(idx) >= uint64(len(f.indexedAdapters)) {
@@ -382,7 +416,7 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 	startWatcher(f.ctx, ctx.Done(), f.Close)
 
 	f.filterAdapterList = filterAdapterList
-	if err := f.updateAdapters(); err != nil {
+	if err := f.applyFilterList(); err != nil {
 		if stopErr := f.stop(); stopErr != nil {
 			return fmt.Errorf("%v; the filter is still running: %v", err, stopErr)
 		}
@@ -417,7 +451,7 @@ func (f *QueuedMultiInterfacePacketFilter) Close() error {
 // second one while it waits for the workers, because the packet callbacks may use it.
 func (f *QueuedMultiInterfacePacketFilter) stop() error {
 	f.filterAdapterList = nil
-	if err := f.updateAdapters(); err != nil {
+	if err := f.applyFilterList(); err != nil {
 		f.filterState.store(FilterStateRunning)
 		return err
 	}
