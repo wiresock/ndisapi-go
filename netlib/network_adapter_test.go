@@ -3,6 +3,7 @@
 package netlib
 
 import (
+	"errors"
 	"net"
 	"reflect"
 	"syscall"
@@ -129,5 +130,15 @@ func TestNetworkAdapterReleasesOnlyItsOwnEvent(t *testing.T) {
 	}
 	if own.SignalEvent() == nil || own.CloseEvent() != nil {
 		t.Error("the event was not released")
+	}
+}
+
+func TestGetBestInterfaceReportsMissingAdapter(t *testing.T) {
+	_, err := GetBestInterface(nil, "127.0.0.1") // there is always a route to this one
+	if !errors.Is(err, ErrAdapterNotListed) {
+		t.Errorf("err = %v", err)
+	}
+	if _, err = GetBestInterface(nil, "invalid"); err == nil || errors.Is(err, ErrAdapterNotListed) {
+		t.Errorf("err = %v", err)
 	}
 }

@@ -702,8 +702,13 @@ func (s *SocksLocalRouter) ipInterfaceChangedCallback(callerContext uintptr, row
 }
 
 // followDefaultAdapter restarts the filter if the default network adapter has changed. If this fails, it is tried
-// again after some time, because the traffic may not be filtered until then.
+// again after 5 seconds, and then less and less often, because the traffic may not be filtered until then.
 func (s *SocksLocalRouter) followDefaultAdapter() {
+	s.tryDefaultAdapter(5 * time.Second)
+}
+
+// tryDefaultAdapter tries to follow the default adapter now, and again after the given delay if this fails.
+func (s *SocksLocalRouter) tryDefaultAdapter(delay time.Duration) {
 	s.Lock()
 	defer s.Unlock()
 
@@ -715,11 +720,16 @@ func (s *SocksLocalRouter) followDefaultAdapter() {
 	}
 	if err := s.switchToDefaultAdapter(); err != nil {
 		log.Println(fmt.Errorf("Failed to follow the default network adapter: %v", err))
-		s.retry = time.AfterFunc(5*time.Second, s.followDefaultAdapter)
+		next := 2 * delay
+		if next > time.Minute {
+			next = time.Minute
+		}
+		s.retry = time.AfterFunc(delay, func() { s.tryDefaultAdapter(next) })
 	}
 }
 
-// switchToDefaultAdapter requires the lock to be held and the router to be active.
+// switchToDefaultAdapter requires the lock to be held and the router to be active. It only returns nil if a filter is
+// running on the default adapter, or if there is none at the moment and a filter is still running.
 func (s *SocksLocalRouter) switchToDefaultAdapter() error {
 	adapterInfo, adapters, err := N.GetNetworkAdapterInfo(s.NdisApi)
 	if err != nil {
@@ -728,6 +738,10 @@ func (s *SocksLocalRouter) switchToDefaultAdapter() error {
 
 	defaultAdapter, err := N.GetBestInterface(adapterInfo, "8.8.8.8")
 	if err != nil {
+		if s.filtered == nil || errors.Is(err, N.ErrAdapterNotListed) {
+			// The driver may list the adapter without another change of the IP interface.
+			return fmt.Errorf("failed to find the default adapter: %w", err)
+		}
 		// There will be another change when it is back.
 		log.Println(fmt.Errorf("IP Interface changed: no internet available: %v", err))
 		return nil
@@ -742,7 +756,14 @@ func (s *SocksLocalRouter) switchToDefaultAdapter() error {
 	if err := s.closeFilter(); err != nil {
 		return fmt.Errorf("failed to close filter: %v", err)
 	}
-	return s.startFilter()
+	if err := s.startFilter(); err != nil {
+		return err
+	}
+	if !isSameAdapter(s.filtered, defaultAdapter, adapters) {
+		// It was not available any more, or has changed again.
+		return fmt.Errorf("the filter has been started on %s instead of %s", s.defaultAdapter.Name, defaultAdapter.Name)
+	}
+	return nil
 }
 
 func serializePacket(b *A.IntermediateBuffer, packet gopacket.Packet) {

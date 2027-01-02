@@ -4,6 +4,7 @@ package netlib
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -11,6 +12,10 @@ import (
 
 	A "github.com/wiresock/ndisapi-go/v2"
 )
+
+// ErrAdapterNotListed means that the best interface of Windows is not in the given adapter list. The list of the
+// driver may be incomplete for a moment after a network change.
+var ErrAdapterNotListed = errors.New("the best network interface is not in the adapter list")
 
 type NetworkAdapterInfo struct {
 	*net.Interface
@@ -72,7 +77,8 @@ func GetNetworkAdapterInfo(api *A.NdisApi) ([]*NetworkAdapterInfo, *A.TcpAdapter
 }
 
 // GetBestInterface determines the best network interface for a given IP address.
-// It uses a list of network adapter information to find the matching adapter.
+// It uses a list of network adapter information to find the matching adapter. The error is ErrAdapterNotListed (see
+// errors.Is) if there is a route, but the list does not have its interface.
 func GetBestInterface(adapters []*NetworkAdapterInfo, ipStr string) (*NetworkAdapterInfo, error) {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
@@ -96,7 +102,7 @@ func GetBestInterface(adapters []*NetworkAdapterInfo, ipStr string) (*NetworkAda
 		}
 	}
 
-	return nil, fmt.Errorf("interface %d is not in the adapter list", bestIfIndex)
+	return nil, fmt.Errorf("%w: interface %d", ErrAdapterNotListed, bestIfIndex)
 }
 
 // getAddrFromIPPort builds a sockaddr_in or sockaddr_in6 structure.
