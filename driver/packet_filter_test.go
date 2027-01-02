@@ -5,6 +5,7 @@ package driver
 import (
 	"context"
 	"math/rand"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	A "github.com/wiresock/ndisapi-go/v2"
+	N "github.com/wiresock/ndisapi-go/v2/netlib"
 )
 
 const tunnelMode = A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL
@@ -173,6 +175,45 @@ func TestSingleFiltersRecoverFromFailedStart(t *testing.T) {
 		if err := filter.start(); err != nil {
 			t.Fatal(err)
 		}
+		closeInTime(t, filter)
+	})
+}
+
+// The list must be the one that StartFilter uses, also if the driver has another one by now.
+func TestSingleFiltersReturnTheirInterfaceList(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		single, ok := filter.PacketFilter.(interface {
+			SingleInterfacePacketFilter
+			GetInterfaceList() []*N.NetworkAdapter
+		})
+		if !ok {
+			return
+		}
+		expect := func(want ...string) {
+			t.Helper()
+			var got []string
+			for _, adapter := range single.GetInterfaceList() {
+				got = append(got, adapter.InternalName)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("list = %v, want %v", got, want)
+			}
+		}
+		d.setAdapters("adapter2", "adapter0")
+		expect("adapter0", "adapter1")
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.expectModes(t, tunnelMode, 0, 0)
+		closeInTime(t, filter)
+		if err := single.Reconfigure(); err != nil {
+			t.Fatal(err)
+		}
+		expect("adapter2", "adapter0")
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		d.expectModes(t, 0, 0, tunnelMode)
 		closeInTime(t, filter)
 	})
 }

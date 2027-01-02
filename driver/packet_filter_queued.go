@@ -93,6 +93,15 @@ func (f *QueuedPacketFilter) drainQueues() {
 	}
 }
 
+// GetInterfaceList returns the adapters that the index given to StartFilter refers to, in the same order. They are
+// those given to the constructor or found by the last Reconfigure call. An index from another list may belong to a
+// different adapter. It must not be called from the packet callbacks.
+func (f *QueuedPacketFilter) GetInterfaceList() []*N.NetworkAdapter {
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+	return f.networkInterfaces
+}
+
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
 func (f *QueuedPacketFilter) Reconfigure() error {
 	f.closeLock.Lock()

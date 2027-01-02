@@ -84,6 +84,15 @@ func (f *SimplePacketFilter) initFilter() error {
 	return activateAdapter(f.networkInterfaces[f.adapter], A.MSTCP_FLAG_SENT_TUNNEL|A.MSTCP_FLAG_RECV_TUNNEL)
 }
 
+// GetInterfaceList returns the adapters that the index given to StartFilter refers to, in the same order. They are
+// those given to the constructor or found by the last Reconfigure call. An index from another list may belong to a
+// different adapter. It must not be called from the packet callbacks.
+func (f *SimplePacketFilter) GetInterfaceList() []*N.NetworkAdapter {
+	f.closeLock.Lock()
+	defer f.closeLock.Unlock()
+	return f.networkInterfaces
+}
+
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
 func (f *SimplePacketFilter) Reconfigure() error {
 	f.closeLock.Lock()
