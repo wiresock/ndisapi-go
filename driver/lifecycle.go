@@ -18,6 +18,7 @@ import (
 
 var (
 	errNotStopped     = errors.New("filter is not stopped")
+	errNotStarted     = errors.New("filter has never been running")
 	errNotRunning     = errors.New("filter is not running")
 	errInvalidAdapter = errors.New("adapter index is out of range")
 	errNoAdapters     = errors.New("no network adapters to filter")

@@ -348,54 +348,99 @@ func TestFiltersReleaseEvents(t *testing.T) {
 	})
 }
 
-// It is the filtered adapter, also if the list was updated since.
-func TestQueuedFilterInsertsPacketsIntoFilteredAdapter(t *testing.T) {
-	d := newFakeDriver(t, "adapter0", "adapter1")
-	pass := func(A.Handle, *A.IntermediateBuffer) A.FilterAction { return A.FilterActionPass }
-	filter, err := NewQueuedPacketFilter(context.Background(), &A.NdisApi{}, d.adapterList(), pass, pass)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var targets []A.Handle
-	ioControl := winio.DeviceIoControl
-	winio.DeviceIoControl = func(h windows.Handle, code uint32, in *byte, sizeIn uint32, out *byte, sizeOut uint32, returned *uint32, o *windows.Overlapped) error {
-		if code == A.IOCTL_NDISRD_SEND_PACKET_TO_ADAPTER || code == A.IOCTL_NDISRD_SEND_PACKET_TO_MSTCP {
-			targets = append(targets, (*A.EtherRequest)(unsafe.Pointer(in)).AdapterHandle)
-			return nil
-		}
-		return ioControl(h, code, in, sizeIn, out, sizeOut, returned, o)
-	}
-	insert := func() error {
-		if err := filter.InsertPacketToAdapter(&A.IntermediateBuffer{}); err != nil {
-			return err
-		}
-		return filter.InsertPacketToMstcp(&A.IntermediateBuffer{})
-	}
-	if err := filter.StartFilter(1); err != nil {
-		t.Fatal(err)
-	}
-	if err := insert(); err != nil {
-		t.Fatal(err)
-	}
-	closeInTime(t, filter)
-	d.setAdapters("adapter0")
-	if err := filter.Reconfigure(); err != nil {
-		t.Fatal(err)
-	}
-	if err := insert(); err != nil {
-		t.Fatal(err)
-	}
-	for _, target := range targets {
-		if target != (A.Handle{'1'}) {
-			t.Errorf("packets were inserted into %v", targets)
-			break
-		}
-	}
-	if filter, err = NewQueuedPacketFilter(context.Background(), &A.NdisApi{}, &A.TcpAdapterList{}, pass, pass); err != nil {
-		t.Fatal(err)
-	}
-	if insert() == nil {
-		t.Error("a packet was inserted without an adapter")
+func TestQueuedFilterInsertsPacketsIntoLastFilteredAdapter(t *testing.T) {
+	first, second := testAdapter, A.Handle{'1'}
+	for _, test := range []struct {
+		name   string
+		start  int // the adapter to start on first, or -1
+		change func(*testing.T, *fakeDriver, *QueuedPacketFilter)
+		want   *A.Handle // nil if inserting must fail
+	}{
+		{"never started", -1, func(*testing.T, *fakeDriver, *QueuedPacketFilter) {}, nil},
+		{"never started successfully", -1, func(t *testing.T, d *fakeDriver, f *QueuedPacketFilter) {
+			d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.Handle{})
+			if f.StartFilter(1) == nil {
+				t.Fatal("filter was started")
+			}
+		}, nil},
+		{"running", 1, func(*testing.T, *fakeDriver, *QueuedPacketFilter) {}, &second},
+		{"closed", 1, func(t *testing.T, _ *fakeDriver, f *QueuedPacketFilter) { closeInTime(t, f) }, &second},
+		{"not listed any more", 1, func(t *testing.T, d *fakeDriver, f *QueuedPacketFilter) {
+			closeInTime(t, f)
+			d.setAdapters("adapter0")
+			if err := f.Reconfigure(); err != nil {
+				t.Fatal(err)
+			}
+		}, &second},
+		{"failed to start on another adapter", 0, func(t *testing.T, d *fakeDriver, f *QueuedPacketFilter) {
+			closeInTime(t, f)
+			d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, second)
+			if f.StartFilter(1) == nil {
+				t.Fatal("filter was started")
+			}
+		}, &first},
+		{"failed to start on a reassigned handle", 0, func(t *testing.T, d *fakeDriver, f *QueuedPacketFilter) {
+			closeInTime(t, f)
+			d.setAdapters("adapter0", "other1")
+			if f.StartFilter(1) == nil {
+				t.Fatal("filter was started")
+			}
+		}, &first},
+		{"started on another adapter", 0, func(t *testing.T, _ *fakeDriver, f *QueuedPacketFilter) {
+			closeInTime(t, f)
+			if err := f.StartFilter(1); err != nil {
+				t.Fatal(err)
+			}
+		}, &second},
+		{"handle reassigned", 0, func(t *testing.T, d *fakeDriver, f *QueuedPacketFilter) {
+			closeInTime(t, f)
+			d.setAdapters("other0", "adapter1")
+		}, nil},
+		{"handle reassigned, then reconfigured", 0, func(t *testing.T, d *fakeDriver, f *QueuedPacketFilter) {
+			closeInTime(t, f)
+			d.setAdapters("other0", "adapter1")
+			if err := f.Reconfigure(); err != nil {
+				t.Fatal(err)
+			}
+		}, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d := newFakeDriver(t, "adapter0", "adapter1")
+			pass := func(A.Handle, *A.IntermediateBuffer) A.FilterAction { return A.FilterActionPass }
+			filter, err := NewQueuedPacketFilter(context.Background(), &A.NdisApi{}, d.adapterList(), pass, pass)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var targets []A.Handle
+			ioControl := winio.DeviceIoControl
+			winio.DeviceIoControl = func(h windows.Handle, code uint32, in *byte, sizeIn uint32, out *byte, sizeOut uint32, returned *uint32, o *windows.Overlapped) error {
+				if code == A.IOCTL_NDISRD_SEND_PACKET_TO_ADAPTER || code == A.IOCTL_NDISRD_SEND_PACKET_TO_MSTCP {
+					targets = append(targets, (*A.EtherRequest)(unsafe.Pointer(in)).AdapterHandle)
+					return nil
+				}
+				return ioControl(h, code, in, sizeIn, out, sizeOut, returned, o)
+			}
+			if test.start >= 0 {
+				if err := filter.StartFilter(test.start); err != nil {
+					t.Fatal(err)
+				}
+			}
+			test.change(t, d, filter)
+			d.fail(0, A.Handle{})
+
+			toAdapter := filter.InsertPacketToAdapter(&A.IntermediateBuffer{})
+			toMstcp := filter.InsertPacketToMstcp(&A.IntermediateBuffer{})
+			if test.want == nil {
+				if toAdapter == nil || toMstcp == nil || len(targets) != 0 {
+					t.Errorf("packets were inserted into %v, errors: %v, %v", targets, toAdapter, toMstcp)
+				}
+			} else if toAdapter != nil || toMstcp != nil || len(targets) != 2 || targets[0] != *test.want || targets[1] != *test.want {
+				t.Errorf("packets were inserted into %v instead of %v, errors: %v, %v", targets, *test.want, toAdapter, toMstcp)
+			}
+			if filter.GetFilterState() == FilterStateRunning {
+				closeInTime(t, filter)
+			}
+		})
 	}
 }
 

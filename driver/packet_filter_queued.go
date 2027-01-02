@@ -4,7 +4,9 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 
 	A "github.com/wiresock/ndisapi-go/v2"
 	N "github.com/wiresock/ndisapi-go/v2/netlib"
@@ -26,6 +28,7 @@ type QueuedPacketFilter struct {
 	filterState          FilterState
 	networkInterfaces    []*N.NetworkAdapter
 	active               *N.NetworkAdapter // the filtered adapter, or the last one if stopped
+	target               atomic.Value      // the same for the insertion methods, which are called without closeLock
 
 	wg        sync.WaitGroup
 	cancel    context.CancelFunc
@@ -55,17 +58,14 @@ func NewQueuedPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpA
 	}
 
 	filter.networkInterfaces = newNetworkInterfaces(api, adapters, nil)
-	if len(filter.networkInterfaces) > 0 {
-		filter.active = filter.networkInterfaces[0]
-	}
 
 	return filter, nil
 }
 
 // initFilter initializes the filter and associated data structures required for packet filtering.
-func (f *QueuedPacketFilter) initFilter() error {
+func (f *QueuedPacketFilter) initFilter(active *N.NetworkAdapter) error {
 	for i := 0; i < A.MaximumBlockNum; i++ {
-		packetBlock := NewPacketBlock(f.active.GetAdapter())
+		packetBlock := NewPacketBlock(active.GetAdapter())
 		f.packetReadChan <- packetBlock
 	}
 
@@ -76,7 +76,7 @@ func (f *QueuedPacketFilter) initFilter() error {
 	if f.filterIncomingPacket != nil {
 		mode |= A.MSTCP_FLAG_RECV_TUNNEL
 	}
-	if err := activateAdapter(f.active, mode); err != nil {
+	if err := activateAdapter(active, mode); err != nil {
 		f.drainQueues()
 		return err
 	}
@@ -146,13 +146,13 @@ func (f *QueuedPacketFilter) StartFilter(adapter int) error {
 		f.filterState.store(FilterStateStopped)
 		return err
 	}
-	f.active = active
-
-	if err := f.initFilter(); err != nil {
-		_ = f.active.CloseEvent()
+	if err := f.initFilter(active); err != nil {
+		_ = active.CloseEvent()
 		f.filterState.store(FilterStateStopped)
 		return err
 	}
+	f.active = active
+	f.target.Store(active)
 	f.filterState.store(FilterStateRunning)
 
 	// Not derived from f.ctx: the workers must run until the watcher has restored the adapter.
@@ -172,7 +172,8 @@ func (f *QueuedPacketFilter) StartFilter(adapter int) error {
 // Close stops packet filtering. It must not be called from the packet callbacks.
 //
 // If the adapter cannot be restored, Close returns an error and the filter keeps running, because the traffic
-// of the adapter would be blocked otherwise. Close can be called again to retry.
+// of the adapter would be blocked otherwise. Close can be called again to retry. The adapter may not be filtered any
+// more in the meantime, because the error may also come from a later step than resetting its mode.
 //
 // Close also returns an error if the filter is not running, for example because it was closed when its context was
 // canceled. So only call it again while GetFilterState returns FilterStateRunning.
@@ -199,13 +200,33 @@ func (f *QueuedPacketFilter) Close() error {
 	return nil
 }
 
-// InsertPacketToMstcp inserts a packet into the inbound network flow of the filtered adapter.
+// insertionTarget returns the handle of the adapter that packets are inserted into. It must not take closeLock, which
+// Close holds while it waits for the packet callbacks.
+func (f *QueuedPacketFilter) insertionTarget() (A.Handle, error) {
+	target, _ := f.target.Load().(*N.NetworkAdapter)
+	if target == nil {
+		return A.Handle{}, errNotStarted
+	}
+	// The adapter may have been gone for a long time if the filter is stopped. A running filter does not query the
+	// adapters for each packet.
+	if f.filterState.load() != FilterStateRunning {
+		if _, err := checkHandle(target); err != nil {
+			return A.Handle{}, fmt.Errorf("failed to insert a packet into adapter %s: %w", target.InternalName, err)
+		}
+	}
+	return target.GetAdapter(), nil
+}
+
+// InsertPacketToMstcp inserts a packet into the inbound network flow of the adapter that the filter is running on, or
+// was running on last. A failed StartFilter does not change this adapter. It is an error if the filter has never been
+// running, or if it is stopped and the driver has given the handle of the adapter to another one.
 func (f *QueuedPacketFilter) InsertPacketToMstcp(packetData *A.IntermediateBuffer) error {
-	if f.active == nil {
-		return errNoAdapters
+	target, err := f.insertionTarget()
+	if err != nil {
+		return err
 	}
 	request := &A.EtherRequest{
-		AdapterHandle: f.active.GetAdapter(),
+		AdapterHandle: target,
 		EthernetPacket: A.EthernetPacket{
 			Buffer: packetData,
 		},
@@ -214,13 +235,15 @@ func (f *QueuedPacketFilter) InsertPacketToMstcp(packetData *A.IntermediateBuffe
 	return f.SendPacketToMstcp(request)
 }
 
-// InsertPacketToAdapter inserts a packet into the outbound network flow of the filtered adapter.
+// InsertPacketToAdapter inserts a packet into the outbound network flow of an adapter. This is the same adapter as for
+// InsertPacketToMstcp, with the same errors.
 func (f *QueuedPacketFilter) InsertPacketToAdapter(packetData *A.IntermediateBuffer) error {
-	if f.active == nil {
-		return errNoAdapters
+	target, err := f.insertionTarget()
+	if err != nil {
+		return err
 	}
 	request := &A.EtherRequest{
-		AdapterHandle: f.active.GetAdapter(),
+		AdapterHandle: target,
 		EthernetPacket: A.EthernetPacket{
 			Buffer: packetData,
 		},

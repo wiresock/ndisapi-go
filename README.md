@@ -156,7 +156,7 @@ func main() {
 
 Call `Close` on a packet filter before closing the `NdisApi` instance, so that the adapter returns to its normal mode. If the instance was closed first, the traffic of the adapter is blocked until the filter is closed as well. The filter also closes itself when the context given to its constructor is canceled.
 
-An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. Call `Close` again to retry, but only while `GetFilterState` returns `FilterStateRunning`. `Close` also returns an error for a filter that has already stopped, for example because its context was canceled, and calling it again does not change that. If the adapter was removed, there is nothing to reset, and `Close` only stops the filter.
+An adapter in the tunnel mode blocks its traffic if nobody reads its packets. So if the driver refuses to reset the mode, `Close` returns an error and the filter keeps running. The error may also come from a later step, when the adapter is not filtered any more, so a running filter does not prove that the adapter is filtered then. Call `Close` again to retry, but only while `GetFilterState` returns `FilterStateRunning`. `Close` also returns an error for a filter that has already stopped, for example because its context was canceled, and calling it again does not change that. If the adapter was removed, there is nothing to reset, and `Close` only stops the filter.
 
 Use only one packet filter for an adapter at a time, also across applications. The driver has a single mode and packet event for each adapter, so a second filter would replace those of the first one.
 

@@ -57,7 +57,7 @@ func NewSimplePacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpA
 	return filter, nil
 }
 
-func (f *SimplePacketFilter) initFilter() error {
+func (f *SimplePacketFilter) initFilter(active *N.NetworkAdapter) error {
 	f.packetBuffer = make([]A.IntermediateBuffer, A.MaximumPacketBlock)
 
 	f.readRequest = &MultiRequestBuffer{}
@@ -68,7 +68,7 @@ func (f *SimplePacketFilter) initFilter() error {
 	writeAdapterRequest := (*A.EtherMultiRequest)(unsafe.Pointer(f.writeAdapterRequest))
 	writeMstcpRequest := (*A.EtherMultiRequest)(unsafe.Pointer(f.writeMstcpRequest))
 
-	adapterHandle := f.active.GetAdapter()
+	adapterHandle := active.GetAdapter()
 	readRequest.AdapterHandle = adapterHandle
 	writeAdapterRequest.AdapterHandle = adapterHandle
 	writeMstcpRequest.AdapterHandle = adapterHandle
@@ -81,7 +81,7 @@ func (f *SimplePacketFilter) initFilter() error {
 		readRequest.EthernetPackets[i].Buffer = &f.packetBuffer[i]
 	}
 
-	return activateAdapter(f.active, A.MSTCP_FLAG_SENT_TUNNEL|A.MSTCP_FLAG_RECV_TUNNEL)
+	return activateAdapter(active, A.MSTCP_FLAG_SENT_TUNNEL|A.MSTCP_FLAG_RECV_TUNNEL)
 }
 
 // GetInterfaceList returns the adapters that the index given to StartFilter refers to, in the same order. They are
@@ -135,13 +135,12 @@ func (f *SimplePacketFilter) StartFilter(adapterIdx int) error {
 		f.filterState.store(FilterStateStopped)
 		return err
 	}
-	f.active = active
-
-	if err := f.initFilter(); err != nil {
-		_ = f.active.CloseEvent()
+	if err := f.initFilter(active); err != nil {
+		_ = active.CloseEvent()
 		f.filterState.store(FilterStateStopped)
 		return err
 	}
+	f.active = active
 	f.filterState.store(FilterStateRunning)
 
 	// Not derived from f.ctx: the workers must run until the watcher has restored the adapter.
@@ -159,7 +158,8 @@ func (f *SimplePacketFilter) StartFilter(adapterIdx int) error {
 // Close stops packet filtering. It must not be called from the packet callbacks.
 //
 // If the adapter cannot be restored, Close returns an error and the filter keeps running, because the traffic
-// of the adapter would be blocked otherwise. Close can be called again to retry.
+// of the adapter would be blocked otherwise. Close can be called again to retry. The adapter may not be filtered any
+// more in the meantime, because the error may also come from a later step than resetting its mode.
 //
 // Close also returns an error if the filter is not running, for example because it was closed when its context was
 // canceled. So only call it again while GetFilterState returns FilterStateRunning.

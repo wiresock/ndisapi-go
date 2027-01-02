@@ -309,7 +309,7 @@ func (f *QueuedMultiInterfacePacketFilter) FilterNetworkAdapter(name string) err
 }
 
 // UnfilterNetworkAdapter removes the specified network adapter from the filter list. An error means that the
-// adapter could not be restored. Its packets are still filtered then. It is tried again on adapter changes
+// adapter could not be restored. Its packets may still be filtered then. It is tried again on adapter changes
 // and by UnfilterNetworkAdapter, UpdateAdaptersFilterState and Close.
 func (f *QueuedMultiInterfacePacketFilter) UnfilterNetworkAdapter(name string) error {
 	name = strings.TrimRight(name, "\x00") // may come as is from TcpAdapterList
@@ -444,7 +444,8 @@ func (f *QueuedMultiInterfacePacketFilter) StartFilter(filterAdapterIdx ...uint3
 // Close stops packet filtering. It must not be called from the packet callbacks.
 //
 // If an adapter cannot be restored, Close returns an error and the filter keeps running on this adapter,
-// because its traffic would be blocked otherwise. Close can be called again to retry.
+// because its traffic would be blocked otherwise. Close can be called again to retry. The adapter may not be filtered
+// any more in the meantime, because the error may also come from a later step than resetting its mode.
 //
 // Close also returns an error if the filter is not running, for example because it was closed when its context was
 // canceled. So only call it again while GetFilterState returns FilterStateRunning.
