@@ -3,7 +3,7 @@
 package driver
 
 import (
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 // UnsortedPacketBlock represents a block of unsorted packets.

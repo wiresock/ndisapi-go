@@ -5,7 +5,7 @@ package driver
 import (
 	"unsafe"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
 
 // RequestStorageType represents the storage type for requests.

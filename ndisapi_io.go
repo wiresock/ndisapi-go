@@ -4,6 +4,8 @@ package ndisapi
 
 import (
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const MaximumBlockNum = 10
@@ -29,6 +31,19 @@ type EtherMultiRequest struct {
 	EthernetPackets [MaximumPacketBlock]EthernetPacket
 }
 
+// multiRequestSize returns the number of bytes the driver expects for a multi-packet request: the
+// header followed by exactly PacketsNumber packet pointers. The native ETH_M_REQUEST declares a
+// one-element array, whereas EtherMultiRequest already holds MaximumPacketBlock pointers, so its
+// size cannot be used as the base.
+func multiRequestSize(packet *EtherMultiRequest) (uint32, error) {
+	if packet == nil || packet.PacketsNumber == 0 || packet.PacketsNumber > MaximumPacketBlock {
+		return 0, windows.ERROR_INVALID_PARAMETER
+	}
+
+	return uint32(unsafe.Offsetof(packet.EthernetPackets)) +
+		packet.PacketsNumber*uint32(unsafe.Sizeof(EthernetPacket{})), nil
+}
+
 // SendPacketToMstcp sends a packet to the MSTCP.
 func (a *NdisApi) SendPacketToMstcp(packet *EtherRequest) error {
 	return a.DeviceIoControl(
@@ -37,7 +52,7 @@ func (a *NdisApi) SendPacketToMstcp(packet *EtherRequest) error {
 		uint32(unsafe.Sizeof(EtherRequest{})),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
@@ -50,15 +65,17 @@ func (a *NdisApi) SendPacketToAdapter(packet *EtherRequest) error {
 		uint32(unsafe.Sizeof(EtherRequest{})),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
 // ReadPacket reads a packet from the Windows Packet Filter driver.
-func (a *NdisApi) ReadPacket(packet *EtherRequest) bool {
+//
+// It returns nil when a packet was read. The driver also fails the request if no packet is available.
+func (a *NdisApi) ReadPacket(packet *EtherRequest) error {
 	size := uint32(unsafe.Sizeof(EtherRequest{}))
-	err := a.DeviceIoControl(
+	return a.DeviceIoControl(
 		IOCTL_NDISRD_READ_PACKET,
 		unsafe.Pointer(packet),
 		size,
@@ -67,48 +84,71 @@ func (a *NdisApi) ReadPacket(packet *EtherRequest) bool {
 		nil,
 		nil,
 	)
-
-	return err != nil
 }
 
 // SendPacketsToMstcp sends multiple packets to the Microsoft TCP/IP stack.
 func (a *NdisApi) SendPacketsToMstcp(packet *EtherMultiRequest) error {
+	size, err := multiRequestSize(packet)
+	if err != nil {
+		return err
+	}
+
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_SEND_PACKETS_TO_MSTCP,
 		unsafe.Pointer(packet),
-		uint32(unsafe.Sizeof(EtherMultiRequest{}))+uint32(unsafe.Sizeof(EthernetPacket{}))*(packet.PacketsNumber-1),
+		size,
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
 // SendPacketsToAdapter sends multiple packets to the network adapter.
 func (a *NdisApi) SendPacketsToAdapter(packet *EtherMultiRequest) error {
+	size, err := multiRequestSize(packet)
+	if err != nil {
+		return err
+	}
+
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_SEND_PACKETS_TO_ADAPTER,
 		unsafe.Pointer(packet),
-		uint32(unsafe.Sizeof(EtherMultiRequest{}))+uint32(unsafe.Sizeof(EthernetPacket{}))*(packet.PacketsNumber-1),
+		size,
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
-// ReadPackets reads multiple packets from the network adapter.
-func (a *NdisApi) ReadPackets(packet *EtherMultiRequest) bool {
-	size := uint32(unsafe.Sizeof(EtherMultiRequest{})) + uint32(unsafe.Sizeof(EthernetPacket{}))*(packet.PacketsNumber-1)
-	err := a.DeviceIoControl(
+// ReadPackets reads up to PacketsNumber packets from the network adapter and stores the number of
+// packets read in PacketsSuccess.
+//
+// It returns nil when packets were read. The driver also fails the request if no packet is available.
+func (a *NdisApi) ReadPackets(packet *EtherMultiRequest) error {
+	size, err := multiRequestSize(packet)
+	if err != nil {
+		return err
+	}
+
+	packet.PacketsSuccess = 0
+	err = a.DeviceIoControl(
 		IOCTL_NDISRD_READ_PACKETS,
 		unsafe.Pointer(packet),
 		size,
 		unsafe.Pointer(packet),
 		size,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 
-	return err != nil
+	if err == nil && packet.PacketsSuccess > packet.PacketsNumber {
+		err = windows.ERROR_INVALID_DATA
+	}
+	if err != nil {
+		packet.PacketsSuccess = 0
+	}
+
+	return err
 }

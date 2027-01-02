@@ -3,7 +3,7 @@
 package main
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -23,7 +23,6 @@ type TransparentProxy struct {
 	socksUsername string
 	socksPassword string
 	listener      net.Listener
-	cancel        context.CancelFunc
 
 	queryRemotePeer queryRemotePeer
 }
@@ -32,7 +31,7 @@ type TransparentProxy struct {
 // a transparent proxy that forwards traffic to a remote host via SOCKS5 proxy.
 func NewTransparentProxy(localProxyPort uint16, socksEndpoint string, socksUsername, socksPassword string, queryRemotePeer queryRemotePeer) *TransparentProxy {
 	return &TransparentProxy{
-		port:            localProxyPort,
+		port: localProxyPort,
 
 		socksEndpoint:   socksEndpoint,
 		socksUsername:   socksUsername,
@@ -41,28 +40,27 @@ func NewTransparentProxy(localProxyPort uint16, socksEndpoint string, socksUsern
 	}
 }
 
-// Start starts the transparent proxy server.
-func (tp *TransparentProxy) Start(ctx context.Context) error {
-	var err error
-	tp.listener, err = net.Listen("tcp", fmt.Sprintf(":%d", tp.port))
+// Listen opens the local port of the proxy. GetLocalProxyPort returns it from then on.
+func (tp *TransparentProxy) Listen() error {
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", tp.port))
 	if err != nil {
 		return fmt.Errorf("failed to start listener: %v", err)
 	}
+	tp.listener = listener
 
-	log.Printf("Transparent proxy listening on %s", tp.listener.Addr().String())
+	log.Printf("Transparent proxy listening on %s", listener.Addr().String())
+	return nil
+}
 
-	ctx, tp.cancel = context.WithCancel(ctx)
-
+// Serve accepts connections until Stop is called. It returns an error if it ends for another reason.
+func (tp *TransparentProxy) Serve() error {
 	for {
 		conn, err := tp.listener.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
-				log.Printf("failed to accept connection: %v", err)
-				continue
-			}
+			return fmt.Errorf("failed to accept connection: %v", err)
 		}
 
 		go tp.handleConnection(conn)
@@ -137,9 +135,6 @@ func (tp *TransparentProxy) forwardData(src, dst net.Conn, wg *sync.WaitGroup) {
 
 // Stop stops the transparent proxy server.
 func (tp *TransparentProxy) Stop() {
-	if tp.cancel != nil {
-		tp.cancel()
-	}
 	if tp.listener != nil {
 		tp.listener.Close()
 	}

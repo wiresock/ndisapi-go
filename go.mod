@@ -1,4 +1,4 @@
-module github.com/wiresock/ndisapi-go
+module github.com/wiresock/ndisapi-go/v2
 
 go 1.15
 

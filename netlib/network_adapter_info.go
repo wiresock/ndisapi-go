@@ -1,13 +1,21 @@
+//go:build windows
+
 package netlib
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
 	"syscall"
 
-	A "github.com/wiresock/ndisapi-go"
+	A "github.com/wiresock/ndisapi-go/v2"
 )
+
+// ErrAdapterNotListed means that the best interface of Windows is not in the given adapter list. The list of the
+// driver may be incomplete for a moment after a network change.
+var ErrAdapterNotListed = errors.New("the best network interface is not in the adapter list")
 
 type NetworkAdapterInfo struct {
 	*net.Interface
@@ -69,23 +77,22 @@ func GetNetworkAdapterInfo(api *A.NdisApi) ([]*NetworkAdapterInfo, *A.TcpAdapter
 }
 
 // GetBestInterface determines the best network interface for a given IP address.
-// It uses a list of network adapter information to find the matching adapter.
+// It uses a list of network adapter information to find the matching adapter. The error is ErrAdapterNotListed (see
+// errors.Is) if there is a route, but the list does not have its interface.
 func GetBestInterface(adapters []*NetworkAdapterInfo, ipStr string) (*NetworkAdapterInfo, error) {
-	var bestIfIndex uint32 = 0
-
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
 		return nil, fmt.Errorf("invalid IP address: %s", ipStr)
 	}
 
-
-	sockAddr, err := getAddrFromIPPort(ip.To4(), 0)
+	sockAddr, err := getAddrFromIPPort(ip, 0)
 	if err != nil {
 		return nil, err
 	}
 
+	var bestIfIndex uint32
 	err = getBestInterfaceEx(sockAddr, &bestIfIndex)
-	if err != nil && bestIfIndex == 0 {
+	if err != nil {
 		return nil, err
 	}
 
@@ -95,45 +102,29 @@ func GetBestInterface(adapters []*NetworkAdapterInfo, ipStr string) (*NetworkAda
 		}
 	}
 
-	return nil, fmt.Errorf("IPv6 is not supported yet")
+	return nil, fmt.Errorf("%w: interface %d", ErrAdapterNotListed, bestIfIndex)
 }
 
+// getAddrFromIPPort builds a sockaddr_in or sockaddr_in6 structure.
 func getAddrFromIPPort(ip net.IP, port int) ([]byte, error) {
 	if port < 0 || port > 0xFFFF {
 		return nil, fmt.Errorf("port out of range (0-65535)")
 	}
 
-	var ipLen, ipOffset int
-	var ipBytes []byte
 	data := make([]byte, 64)
+	binary.BigEndian.PutUint16(data[2:], uint16(port))
 
 	if v4 := ip.To4(); v4 != nil {
-		// IPv4
-		data[0] = byte(syscall.AF_INET)       // Family
-		data[1] = byte(syscall.AF_INET >> 8) // Upper byte of family
-		ipLen = net.IPv4len
-		ipOffset = 2
-		ipBytes = v4
+		// family (2), port (2), address (4)
+		binary.LittleEndian.PutUint16(data, syscall.AF_INET)
+		copy(data[4:], v4)
+	} else if v6 := ip.To16(); v6 != nil {
+		// family (2), port (2), flow info (4), address (16), scope (4)
+		binary.LittleEndian.PutUint16(data, syscall.AF_INET6)
+		copy(data[8:], v6)
 	} else {
-		// IPv6
-		data[0] = byte(syscall.AF_INET6)       // Family
-		data[1] = byte(syscall.AF_INET6 >> 8) // Upper byte of family
-		ipLen = net.IPv6len
-		ipOffset = 6
-		ipBytes = ip.To16()
-	}
-
-	if ipLen == 0 {
 		return nil, fmt.Errorf("invalid IP")
 	}
-
-	// Add port in big-endian format
-	bePort := uint16((port&0xFF)<<8 | (port>>8)&0xFF) // Equivalent to htons
-	data[2] = byte(bePort >> 8) // High byte
-	data[3] = byte(bePort & 0xFF) // Low byte
-
-	// Copy the IP address into the data buffer
-	copy(data[ipOffset:], ipBytes)
 
 	return data, nil
 }

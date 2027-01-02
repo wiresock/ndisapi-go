@@ -19,8 +19,8 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 
-	A "github.com/wiresock/ndisapi-go"
-	D "github.com/wiresock/ndisapi-go/driver"
+	A "github.com/wiresock/ndisapi-go/v2"
+	D "github.com/wiresock/ndisapi-go/v2/driver"
 )
 
 func main() {
@@ -66,9 +66,9 @@ func main() {
 		api,
 		adapters,
 		func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction {
-			data := buffer.Buffer
+			data := buffer.Buffer[:buffer.Length]
 
-			packet := gopacket.NewPacket(data[:], layers.LayerTypeEthernet, gopacket.Default)
+			packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
 
 			ci := gopacket.CaptureInfo{
 				Timestamp:     time.Now(),
@@ -80,9 +80,9 @@ func main() {
 			return A.FilterActionPass
 		},
 		func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction {
-			data := buffer.Buffer
+			data := buffer.Buffer[:buffer.Length]
 
-			packet := gopacket.NewPacket(data[:], layers.LayerTypeEthernet, gopacket.Default)
+			packet := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
 
 			ci := gopacket.CaptureInfo{
 				Timestamp:     time.Now(),
@@ -99,15 +99,29 @@ func main() {
 		return
 	}
 
+	// From here on, Ctrl+C must not end the program without closing the filter.
+	osSignals := make(chan os.Signal, 1)
+	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
+
 	if err := filter.StartFilter(adapterIndex); err != nil {
 		log.Panic(err)
 	}
-	defer filter.Close()
+	defer closeFilter(filter)
 
-	{
-		osSignals := make(chan os.Signal, 1)
-		signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
-		<-osSignals
+	<-osSignals
+}
+
+// closeFilter tries until the filter has stopped: if the program ends while the adapter is still filtered, nobody
+// reads its packets any more, and its traffic is blocked. Ctrl+C ends the program anyway while this runs.
+func closeFilter(filter D.PacketFilter) {
+	signal.Reset(os.Interrupt, syscall.SIGTERM)
+	for {
+		err := filter.Close()
+		if err == nil || filter.GetFilterState() != D.FilterStateRunning {
+			return
+		}
+		log.Printf("Failed to close the filter, trying again: %v", err)
+		time.Sleep(time.Second)
 	}
 }
 

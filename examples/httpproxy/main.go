@@ -16,13 +16,14 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 
-	A "github.com/wiresock/ndisapi-go"
-	D "github.com/wiresock/ndisapi-go/driver"
-	N "github.com/wiresock/ndisapi-go/netlib"
+	A "github.com/wiresock/ndisapi-go/v2"
+	D "github.com/wiresock/ndisapi-go/v2/driver"
+	N "github.com/wiresock/ndisapi-go/v2/netlib"
 )
 
 var (
@@ -86,6 +87,10 @@ func main() {
 
 		return "", fmt.Errorf("could not find original destination")
 	})
+	if err := localProxy.Listen(); err != nil {
+		log.Println(err)
+		return
+	}
 	defer localProxy.Stop()
 
 	filter, err := D.NewSimplePacketFilter(ctx, api, adapters, nil, func(handle A.Handle, b *A.IntermediateBuffer) A.FilterAction {
@@ -202,14 +207,37 @@ func main() {
 		return
 	}
 
-	filter.StartFilter(adapterIndex)
-	defer filter.Close()
+	// From here on, Ctrl+C must not end the program without closing the filter.
+	osSignals := make(chan os.Signal, 1)
+	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
 
-	localProxy.Start(ctx)
-	{
-		osSignals := make(chan os.Signal, 1)
-		signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
-		<-osSignals
+	if err := filter.StartFilter(adapterIndex); err != nil {
+		log.Println(fmt.Errorf("Failed to start the filter: %v", err))
+		return
+	}
+	defer closeFilter(filter)
+
+	served := make(chan error, 1)
+	go func() { served <- localProxy.Serve() }()
+
+	select {
+	case <-osSignals:
+	case err := <-served:
+		log.Println(fmt.Errorf("Transparent proxy has stopped: %v", err))
+	}
+}
+
+// closeFilter tries until the filter has stopped: if the program ends while the adapter is still filtered, nobody
+// reads its packets any more, and its traffic is blocked. Ctrl+C ends the program anyway while this runs.
+func closeFilter(filter D.PacketFilter) {
+	signal.Reset(os.Interrupt, syscall.SIGTERM)
+	for {
+		err := filter.Close()
+		if err == nil || filter.GetFilterState() != D.FilterStateRunning {
+			return
+		}
+		log.Printf("Failed to close the filter, trying again: %v", err)
+		time.Sleep(time.Second)
 	}
 }
 

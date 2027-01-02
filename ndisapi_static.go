@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const RAS_LINK_BUFFER_LENGTH = 2048
@@ -23,10 +25,10 @@ type RASLinkInfo struct {
 	MaximumTotalSize uint32 // Maximum number of bytes per packet
 
 	// Represents the address of the remote node on the link in Ethernet-style format. NDISWAN supplies this value.
-	RemoteAddress net.HardwareAddr // Remote node address in Ethernet format
+	RemoteAddress [ETHER_ADDR_LENGTH]byte // Remote node address in Ethernet format
 
 	// Represents the protocol-determined context for indications on this link in Ethernet-style format.
-	LocalAddress net.HardwareAddr // Local node address in Ethernet format
+	LocalAddress [ETHER_ADDR_LENGTH]byte // Local node address in Ethernet format
 
 	ProtocolBufferLength uint32 // Number of bytes in protocol buffer
 	// Containing protocol-specific information supplied by a higher-level component that makes connections through NDISWAN
@@ -103,6 +105,8 @@ func (a *IPv4Address) GetRange() *IPv4Range {
 	return (*IPv4Range)(unsafe.Pointer(&a.union[0]))
 }
 
+// IPv4AddressFromIP converts an IPv4 net.IPNet to an IPv4Address. An empty mask matches the single host.
+// It returns nil if the address or the mask is not a valid IPv4 one.
 func IPv4AddressFromIP(ipNet net.IPNet) *IPv4Address {
 	if ipNet.IP == nil {
 		return nil
@@ -113,7 +117,17 @@ func IPv4AddressFromIP(ipNet net.IPNet) *IPv4Address {
 		return nil
 	}
 
+	// Masks may be missing (a single host), IPv4, or an IPv4 mask in its 16-byte form.
 	mask := ipNet.Mask
+	switch len(mask) {
+	case 0:
+		mask = net.CIDRMask(32, 32)
+	case net.IPv4len:
+	case net.IPv6len:
+		mask = mask[12:]
+	default:
+		return nil
+	}
 	ipMask := binary.LittleEndian.Uint32(mask)
 
 	subnet := IPv4Subnet{
@@ -252,7 +266,8 @@ func (a *IPv6SubnetOrRange) SetRange(rng IPv4Range) {
 	copy(a.Address[:], (*[unsafe.Sizeof(rng)]byte)(unsafe.Pointer(&rng))[:])
 }
 
-// IPv6AddressFromIP converts a net.IP to an IPv6Address.
+// IPv6AddressFromIP converts an IPv6 net.IPNet to an IPv6Address. An empty mask matches the single host.
+// It returns nil if the address or the mask is not a valid IPv6 one.
 func IPv6AddressFromIP(ipNet net.IPNet) *IPv6Address {
 	if ipNet.IP == nil {
 		return nil
@@ -263,9 +278,14 @@ func IPv6AddressFromIP(ipNet net.IPNet) *IPv6Address {
 		return nil
 	}
 
-	mask := ipNet.Mask
-	ipMask := make([]byte, 16)
-	copy(ipMask, mask)
+	ipMask := ipNet.Mask
+	switch len(ipMask) {
+	case 0:
+		ipMask = net.CIDRMask(128, 128)
+	case net.IPv6len:
+	default:
+		return nil
+	}
 
 	subnet := IPv6Subnet{
 		IP:     [16]byte{},
@@ -459,15 +479,22 @@ const (
 	FILTER_PACKET_PASS     = 0x00000001 // Pass packet if it matches the filter
 	FILTER_PACKET_DROP     = 0x00000002 // Drop packet if it matches the filter
 	FILTER_PACKET_REDIRECT = 0x00000003 // Redirect packet to WinpkFilter client application
-	FILTER_PACKET_PASS_RDR = 0x00000004 // Redirect packet to WinpkFilter client application and pass over network (listen mode)
-	FILTER_PACKET_DROP_RDR = 0x00000005 // Redirect packet to WinpkFilter client application and drop it, e.g. log but remove from the flow (listen mode)
+	FILTER_PACKET_PASS_RDR = 0x00000004 // Pass the original packet and deliver a copy for observation in any adapter mode; the copy must not be reinjected
+	FILTER_PACKET_DROP_RDR = 0x00000005 // Drop the original packet and deliver a copy for observation in any adapter mode; the copy must not be reinjected
 
 	DATA_LINK_LAYER_VALID = 0x00000001 // Match packet against data link layer filter
 	NETWORK_LAYER_VALID   = 0x00000002 // Match packet against network layer filter
 	TRANSPORT_LAYER_VALID = 0x00000004 // Match packet against transport layer filter
+	PROCESS_ID_VALID      = 0x00000008 // StaticFilter.ProcessID is valid
+	FILTER_ID_VALID       = 0x00000010 // StaticFilter.UniqueFilterID is valid
+
+	// STATIC_FILTER_ADAPTER_UNMAPPED is a reserved StaticFilter.Adapter value. The native SDK returns
+	// it to 32-bit processes for adapters it cannot map, and no filter may be set with it.
+	STATIC_FILTER_ADAPTER_UNMAPPED = 0xFFFFFFFF
 )
 
-// StaticFilter defines a static filter entry
+// StaticFilter defines a static filter entry. Its size has changed in version 3.7.1 of the driver, so static
+// filters do not work with older drivers.
 type StaticFilter struct {
 	Adapter        Handle
 	DirectionFlags uint32
@@ -483,6 +510,24 @@ type StaticFilter struct {
 	DataLinkFilter  DataLinkLayerFilter
 	NetworkFilter   NetworkLayerFilter
 	TransportFilter TransportLayerFilter
+
+	// ProcessID is the process the filter belongs to if PROCESS_ID_VALID is set in ValidFields. The
+	// driver removes the filter when the process exits.
+	ProcessID uint64
+	// UniqueFilterID identifies the filter for DeleteStaticFilterById if FILTER_ID_VALID is set in ValidFields.
+	UniqueFilterID uint64
+	Reserved       [4]uint64
+}
+
+// validateStaticFilter rejects filters that must not be sent to the driver, as the native SDK does.
+func validateStaticFilter(filter *StaticFilter) error {
+	if filter == nil {
+		return windows.ERROR_INVALID_PARAMETER
+	}
+	if binary.LittleEndian.Uint64(filter.Adapter[:]) == STATIC_FILTER_ADAPTER_UNMAPPED {
+		return windows.ERROR_INVALID_HANDLE
+	}
+	return nil
 }
 
 // StaticFilterTable represents a table of static filters
@@ -505,6 +550,9 @@ type StaticFilterTable struct {
 }
 
 // StaticFilterWithPosition represents a static filter with a specific insertion position.
+//
+// The native structure is packed: the filter immediately follows the position. On 64-bit targets Go
+// aligns the filter to 8 bytes instead, so this type must not be sent to the driver as is.
 type StaticFilterWithPosition struct {
 	Position      uint32
 	StaticFilters StaticFilter
@@ -520,7 +568,8 @@ type StaticFilterWithPosition struct {
 // offset 8 - mirroring exactly how GetPacketFilterTable reads it back.
 //
 // The number of filters sent is taken from len(packet.StaticFilters); packet.TableSize is
-// ignored on send, so the header count and the filter data can never disagree.
+// ignored on send, so the header count and the filter data can never disagree. The driver refuses
+// an empty table; use ResetPacketFilterTable to remove all filters.
 func (a *NdisApi) SetPacketFilterTable(packet *StaticFilterTable) error {
 	if packet == nil {
 		return a.DeviceIoControl(
@@ -529,9 +578,15 @@ func (a *NdisApi) SetPacketFilterTable(packet *StaticFilterTable) error {
 			0,
 			nil,
 			0,
-			&a.bytesReturned,
+			nil,
 			nil,
 		)
+	}
+
+	for i := range packet.StaticFilters {
+		if err := validateStaticFilter(&packet.StaticFilters[i]); err != nil {
+			return err
+		}
 	}
 
 	tableBuffer := marshalStaticFilterTable(packet)
@@ -542,7 +597,7 @@ func (a *NdisApi) SetPacketFilterTable(packet *StaticFilterTable) error {
 		uint32(len(tableBuffer)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
@@ -574,56 +629,93 @@ func marshalStaticFilterTable(packet *StaticFilterTable) []byte {
 
 // AddStaticFilterFront adds a static filter to the front of the filter list in the Windows Packet Filter driver.
 func (a *NdisApi) AddStaticFilterFront(filter *StaticFilter) error {
+	if err := validateStaticFilter(filter); err != nil {
+		return err
+	}
+
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_ADD_PACKET_FILTER_FRONT,
 		unsafe.Pointer(filter),
 		uint32(unsafe.Sizeof(StaticFilter{})),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
 // AddStaticFilterBack adds a static filter to the end of the filter chain.
 func (a *NdisApi) AddStaticFilterBack(filter *StaticFilter) error {
+	if err := validateStaticFilter(filter); err != nil {
+		return err
+	}
+
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_ADD_PACKET_FILTER_BACK,
 		unsafe.Pointer(filter),
 		uint32(unsafe.Sizeof(StaticFilter{})),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
 // InsertStaticFilter inserts a static filter at a specified position in the filter chain.
 func (a *NdisApi) InsertStaticFilter(filter *StaticFilter, position uint32) error {
-	staticFilter := StaticFilterWithPosition{
-		Position:      position,
-		StaticFilters: *filter,
+	if err := validateStaticFilter(filter); err != nil {
+		return err
 	}
+
+	request := marshalStaticFilterWithPosition(filter, position)
+
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_INSERT_FILTER_BY_INDEX,
-		unsafe.Pointer(&staticFilter),
-		uint32(unsafe.Sizeof(StaticFilterWithPosition{})),
+		unsafe.Pointer(&request[0]),
+		uint32(len(request)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
-// InsertStaticFilter removes a static filter by its unique identifier.
-func (a *NdisApi) RemoveStaticFilter(filterID uint32) error {
+// marshalStaticFilterWithPosition serializes the packed STATIC_FILTER_WITH_POSITION structure.
+func marshalStaticFilterWithPosition(filter *StaticFilter, position uint32) []byte {
+	const positionSize = 4
+	const filterSize = int(unsafe.Sizeof(StaticFilter{}))
+
+	request := make([]byte, positionSize+filterSize)
+	binary.LittleEndian.PutUint32(request, position)
+	copy(request[positionSize:], (*[filterSize]byte)(unsafe.Pointer(filter))[:])
+
+	return request
+}
+
+// RemoveStaticFilter removes a static filter by its zero-based index in the filter table.
+func (a *NdisApi) RemoveStaticFilter(index uint32) error {
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_REMOVE_FILTER_BY_INDEX,
-		unsafe.Pointer(&filterID),
-		uint32(unsafe.Sizeof(filterID)),
+		unsafe.Pointer(&index),
+		uint32(unsafe.Sizeof(index)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
+		nil,
+	)
+}
+
+// DeleteStaticFilterById removes the static filter with the given UniqueFilterID. It requires version
+// 3.7.1 or later of the driver. The driver accepts several filters with the same ID, and this removes all of
+// them. It fails with ERROR_GEN_FAILURE if there is none (both as seen with driver 3.8.4).
+func (a *NdisApi) DeleteStaticFilterById(uniqueFilterID uint64) error {
+	return a.DeviceIoControl(
+		IOCTL_NDISRD_DELETE_FILTER_BY_ID,
+		unsafe.Pointer(&uniqueFilterID),
+		uint32(unsafe.Sizeof(uniqueFilterID)),
+		nil,
+		0,
+		nil,
 		nil,
 	)
 }
@@ -636,14 +728,14 @@ func (a *NdisApi) ResetPacketFilterTable() error {
 		0,
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
 // GetPacketFilterTableSize retrieves the size of the static packet filter table from the Windows Packet Filter driver.
 func (a *NdisApi) GetPacketFilterTableSize() (uint32, error) {
-	var tableSize uint32
+	var tableSize, bytesReturned uint32
 
 	err := a.DeviceIoControl(
 		IOCTL_NDISRD_GET_PACKET_FILTERS_TABLESIZE,
@@ -651,15 +743,15 @@ func (a *NdisApi) GetPacketFilterTableSize() (uint32, error) {
 		0,
 		unsafe.Pointer(&tableSize),
 		uint32(unsafe.Sizeof(tableSize)),
-		&a.bytesReturned,
+		&bytesReturned,
 		nil,
 	)
 
 	if err != nil {
 		return 0, err
 	}
-	if a.bytesReturned != uint32(unsafe.Sizeof(tableSize)) {
-		return 0, fmt.Errorf("invalid static filter table size byte count: %d", a.bytesReturned)
+	if bytesReturned != uint32(unsafe.Sizeof(tableSize)) {
+		return 0, fmt.Errorf("invalid static filter table size byte count: %d", bytesReturned)
 	}
 
 	return tableSize, nil
@@ -682,23 +774,24 @@ func (a *NdisApi) getPacketFilterTable(capacity, controlCode uint32) (*StaticFil
 	tableBuffer := make([]byte, int(bufferSize))
 	binary.LittleEndian.PutUint32(tableBuffer, capacity)
 
+	var bytesReturned uint32
 	err := a.DeviceIoControl(
 		controlCode,
 		nil,
 		0,
 		unsafe.Pointer(&tableBuffer[0]),
 		uint32(bufferSize),
-		&a.bytesReturned,
+		&bytesReturned,
 		nil,
 	)
 	if err != nil {
 		return nil, err
 	}
-	if uint64(a.bytesReturned) < headerSize || uint64(a.bytesReturned) > bufferSize {
-		return nil, fmt.Errorf("invalid static filter table byte count: %d", a.bytesReturned)
+	if uint64(bytesReturned) < headerSize || uint64(bytesReturned) > bufferSize {
+		return nil, fmt.Errorf("invalid static filter table byte count: %d", bytesReturned)
 	}
 	tableSize := binary.LittleEndian.Uint32(tableBuffer)
-	if tableSize > capacity || headerSize+uint64(tableSize)*filterSize > uint64(a.bytesReturned) {
+	if tableSize > capacity || headerSize+uint64(tableSize)*filterSize > uint64(bytesReturned) {
 		return nil, fmt.Errorf("static filter table count %d exceeds returned buffer", tableSize)
 	}
 
@@ -739,7 +832,7 @@ func (a *NdisApi) SetPacketFilterCacheState(state bool) error {
 		uint32(unsafe.Sizeof(cacheState)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
@@ -758,7 +851,7 @@ func (a *NdisApi) SetPacketFragmentCacheState(state bool) error {
 		uint32(unsafe.Sizeof(cacheState)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
@@ -785,7 +878,7 @@ func (a *NdisApi) DisablePacketFragmentCache() error {
 
 // IsNdiswanIP checks if the given adapter is an NDISWANIP interface.
 func (a *NdisApi) IsNdiswanIP(adapterName string) bool {
-	if a.IsWindows10OrGreater() && strings.Contains(adapterName, DEVICE_NDISWANIP) {
+	if strings.EqualFold(trimAdapterName(adapterName), DEVICE_NDISWANIP) {
 		return true
 	}
 
@@ -794,7 +887,7 @@ func (a *NdisApi) IsNdiswanIP(adapterName string) bool {
 
 // IsNdiswanIPv6 checks if the given adapter is an NDISWANIPV6 interface.
 func (a *NdisApi) IsNdiswanIPv6(adapterName string) bool {
-	if a.IsWindows10OrGreater() && strings.Contains(adapterName, DEVICE_NDISWANIPV6) {
+	if strings.EqualFold(trimAdapterName(adapterName), DEVICE_NDISWANIPV6) {
 		return true
 	}
 
@@ -803,7 +896,7 @@ func (a *NdisApi) IsNdiswanIPv6(adapterName string) bool {
 
 // IsNdiswanBh checks if the given adapter is an NDISWANBH interface.
 func (a *NdisApi) IsNdiswanBh(adapterName string) bool {
-	if a.IsWindows10OrGreater() && strings.Contains(adapterName, DEVICE_NDISWANBH) {
+	if strings.EqualFold(trimAdapterName(adapterName), DEVICE_NDISWANBH) {
 		return true
 	}
 

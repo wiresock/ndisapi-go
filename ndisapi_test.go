@@ -11,9 +11,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/windows"
 
-	"github.com/wiresock/ndisapi-go"
-	mock_ndisapi "github.com/wiresock/ndisapi-go/mock"
+	"github.com/wiresock/ndisapi-go/v2"
+	mock_ndisapi "github.com/wiresock/ndisapi-go/v2/mock"
 )
+
+// The mock must be regenerated whenever the interface changes.
+var _ ndisapi.NdisApiInterface = (*mock_ndisapi.MockNdisApiInterface)(nil)
 
 func TestNdisApi_Close(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -85,11 +88,12 @@ func TestNdisApi_GetIntermediateBufferPoolSize(t *testing.T) {
 	defer ctrl.Finish()
 
 	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
-	size := uint32(1024)
-	mockNdis.EXPECT().GetIntermediateBufferPoolSize(size).Return(nil)
+	expectedSize := uint32(1024)
+	mockNdis.EXPECT().GetIntermediateBufferPoolSize().Return(expectedSize, nil)
 
-	err := mockNdis.GetIntermediateBufferPoolSize(size)
+	size, err := mockNdis.GetIntermediateBufferPoolSize()
 	assert.NoError(t, err)
+	assert.Equal(t, expectedSize, size)
 }
 
 func TestNdisApi_GetTcpipBoundAdaptersInfo(t *testing.T) {
@@ -280,10 +284,10 @@ func TestNdisApi_ReadPacket(t *testing.T) {
 
 	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
 	packet := &ndisapi.EtherRequest{}
-	mockNdis.EXPECT().ReadPacket(packet).Return(true)
+	mockNdis.EXPECT().ReadPacket(packet).Return(nil)
 
-	result := mockNdis.ReadPacket(packet)
-	assert.True(t, result)
+	err := mockNdis.ReadPacket(packet)
+	assert.NoError(t, err)
 }
 
 func TestNdisApi_SendPacketsToMstcp(t *testing.T) {
@@ -316,10 +320,10 @@ func TestNdisApi_ReadPackets(t *testing.T) {
 
 	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
 	packet := &ndisapi.EtherMultiRequest{}
-	mockNdis.EXPECT().ReadPackets(packet).Return(true)
+	mockNdis.EXPECT().ReadPackets(packet).Return(nil)
 
-	result := mockNdis.ReadPackets(packet)
-	assert.True(t, result)
+	err := mockNdis.ReadPackets(packet)
+	assert.NoError(t, err)
 }
 
 func TestNdisApi_SetPacketFilterTable(t *testing.T) {
@@ -383,6 +387,18 @@ func TestNdisApi_RemoveStaticFilter(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestNdisApi_DeleteStaticFilterById(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
+	filterID := uint64(12345)
+	mockNdis.EXPECT().DeleteStaticFilterById(filterID).Return(nil)
+
+	err := mockNdis.DeleteStaticFilterById(filterID)
+	assert.NoError(t, err)
+}
+
 func TestNdisApi_ResetPacketFilterTable(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -400,11 +416,11 @@ func TestNdisApi_GetPacketFilterTableSize(t *testing.T) {
 
 	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
 	expectedSize := uint32(10)
-	mockNdis.EXPECT().GetPacketFilterTableSize().Return(&expectedSize, nil)
+	mockNdis.EXPECT().GetPacketFilterTableSize().Return(expectedSize, nil)
 
 	size, err := mockNdis.GetPacketFilterTableSize()
 	assert.NoError(t, err)
-	assert.Equal(t, expectedSize, *size)
+	assert.Equal(t, expectedSize, size)
 }
 
 func TestNdisApi_GetPacketFilterTable(t *testing.T) {
@@ -413,9 +429,9 @@ func TestNdisApi_GetPacketFilterTable(t *testing.T) {
 
 	mockNdis := mock_ndisapi.NewMockNdisApiInterface(ctrl)
 	expectedTable := &ndisapi.StaticFilterTable{}
-	mockNdis.EXPECT().GetPacketFilterTable().Return(expectedTable, nil)
+	mockNdis.EXPECT().GetPacketFilterTable(uint32(1)).Return(expectedTable, nil)
 
-	table, err := mockNdis.GetPacketFilterTable()
+	table, err := mockNdis.GetPacketFilterTable(1)
 	assert.NoError(t, err)
 	assert.Equal(t, expectedTable, table)
 }

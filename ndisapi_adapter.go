@@ -3,7 +3,6 @@
 package ndisapi
 
 import (
-	"bytes"
 	"strings"
 	"unsafe"
 
@@ -51,7 +50,7 @@ func (a *NdisApi) GetTcpipBoundAdaptersInfo() (*TcpAdapterList, error) {
 		uint32(unsafe.Sizeof(tcpAdapterList)),
 		unsafe.Pointer(&tcpAdapterList),
 		uint32(unsafe.Sizeof(tcpAdapterList)),
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 
@@ -70,7 +69,7 @@ func (a *NdisApi) SetAdapterMode(currentMode *AdapterMode) error {
 		uint32(unsafe.Sizeof(AdapterMode{})),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
@@ -83,7 +82,7 @@ func (a *NdisApi) GetAdapterMode(currentMode *AdapterMode) error {
 		uint32(unsafe.Sizeof(AdapterMode{})),
 		unsafe.Pointer(currentMode),
 		uint32(unsafe.Sizeof(AdapterMode{})),
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
@@ -96,7 +95,7 @@ func (a *NdisApi) FlushAdapterPacketQueue(adapter Handle) error {
 		uint32(len(adapter)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
@@ -115,6 +114,7 @@ func (a *NdisApi) GetAdapterPacketQueueSize(adapter Handle, size *uint32) error 
 }
 
 // SetPacketEvent sets a Win32 event to be signaled when a packet arrives at the specified network adapter.
+// The event handle must grant EVENT_MODIFY_STATE access.
 func (a *NdisApi) SetPacketEvent(adapter Handle, win32Event windows.Handle) error {
 	adapterEvent := AdapterEvent{
 		AdapterHandle: adapter,
@@ -127,12 +127,13 @@ func (a *NdisApi) SetPacketEvent(adapter Handle, win32Event windows.Handle) erro
 		uint32(unsafe.Sizeof(adapterEvent)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
-// SetPacketEvent a Win32 event to be signaled when a NDISWAN adapter connect/disconnect occurs.
+// SetWANEvent sets a Win32 event to be signaled when a NDISWAN adapter connect/disconnect occurs.
+// The event handle must grant EVENT_MODIFY_STATE access.
 func (a *NdisApi) SetWANEvent(win32Event windows.Handle) error {
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_SET_WAN_EVENT,
@@ -140,12 +141,13 @@ func (a *NdisApi) SetWANEvent(win32Event windows.Handle) error {
 		uint32(unsafe.Sizeof(win32Event)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
 
-// SetPacketEvent a Win32 event to be signaled when a network adapter list change occurs.
+// SetAdapterListChangeEvent sets a Win32 event to be signaled when a network adapter list change occurs.
+// The event handle must grant EVENT_MODIFY_STATE access.
 func (a *NdisApi) SetAdapterListChangeEvent(win32Event windows.Handle) error {
 	return a.DeviceIoControl(
 		IOCTL_NDISRD_SET_ADAPTER_EVENT,
@@ -153,7 +155,7 @@ func (a *NdisApi) SetAdapterListChangeEvent(win32Event windows.Handle) error {
 		uint32(unsafe.Sizeof(win32Event)),
 		nil,
 		0,
-		&a.bytesReturned,
+		nil,
 		nil,
 	)
 }
@@ -170,20 +172,19 @@ func (a *NdisApi) ConvertWindows2000AdapterName(adapterName string) string {
 		return USER_NDISWANIPV6
 	}
 
-	adapterNameBytes := []byte((strings.TrimPrefix(adapterName, `\DEVICE\`)))
-	adapterNameBytes = bytes.Trim(adapterNameBytes, "\x00")
+	adapterName = strings.TrimPrefix(trimAdapterName(adapterName), `\DEVICE\`)
 
-	keyPath := REGSTR_NETWORK_CONTROL_KEY + string(adapterNameBytes) + REGSTR_VAL_CONNECTION
+	keyPath := REGSTR_NETWORK_CONTROL_KEY + adapterName + REGSTR_VAL_CONNECTION
 
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.READ)
 	if err != nil {
-		return string(adapterNameBytes)
+		return adapterName
 	}
 	defer key.Close()
 
 	val, _, err := key.GetStringValue(REGSTR_VAL_NAME)
 	if err != nil {
-		return string(adapterNameBytes)
+		return adapterName
 	}
 
 	return val
