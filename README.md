@@ -95,6 +95,8 @@ func main() {
 	if err != nil {
 		log.Panic(fmt.Errorf("failed to get static filter: %v", err))
 	}
+	// Remove the filters added below. Close would also remove those of other applications.
+	defer staticFilter.RemoveFiltersIf(func(*driver.Filter) bool { return true })
 
 	ctx := context.Background()
 	filter, err := driver.NewQueuedMultiInterfacePacketFilter(
@@ -124,17 +126,15 @@ func main() {
 		log.Panic(fmt.Errorf("failed to add static filter: %v", err))
 	}
 
+	osSignals := make(chan os.Signal, 1)
+	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
+
 	fmt.Printf("\n\nPacket filtering is started...\nPress Ctrl+C to stop.\n\n")
 	if err := filter.StartFilter(); err != nil {
 		log.Panic(err)
 	}
 	defer filter.Close()
-	defer staticFilter.Close()
-	{
-		osSignals := make(chan os.Signal, 1)
-		signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
-		<-osSignals
-	}
+	<-osSignals
 }
 ```
 

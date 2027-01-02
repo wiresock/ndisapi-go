@@ -71,19 +71,18 @@ func (tp *TransparentProxy) GetLocalUdpProxyPort() uint16 {
 	return uint16(addr.Port)
 }
 
-// Start starts the transparent proxy server.
+// Start starts the transparent proxy server. It is ready when Start returns, and runs until Stop is called.
 func (tp *TransparentProxy) Start(ctx context.Context) error {
-	var err error
-	tp.tcpListener, err = net.Listen("tcp", fmt.Sprintf(":%d", tp.port))
+	tcpListener, err := net.Listen("tcp", fmt.Sprintf(":%d", tp.port))
 	if err != nil {
 		return fmt.Errorf("failed to start TCP listener: %v", err)
 	}
-
-	udpAddr := &net.UDPAddr{Port: int(tp.port)}
-	tp.udpListener, err = net.ListenUDP("udp", udpAddr)
+	udpListener, err := net.ListenUDP("udp", &net.UDPAddr{Port: int(tp.port)})
 	if err != nil {
+		tcpListener.Close()
 		return fmt.Errorf("failed to start UDP listener: %v", err)
 	}
+	tp.tcpListener, tp.udpListener = tcpListener, udpListener
 
 	log.Printf("Transparent proxy listening on TCP %s and UDP %s", tp.tcpListener.Addr().String(), tp.udpListener.LocalAddr().String())
 
@@ -98,12 +97,6 @@ func (tp *TransparentProxy) Start(ctx context.Context) error {
 		defer tp.wg.Done()
 		tp.acceptUdpConnections(ctx)
 	}()
-
-	<-ctx.Done()
-	// Stop may have been called before the listeners were opened, and would not have closed them then.
-	tp.tcpListener.Close()
-	tp.udpListener.Close()
-	tp.wg.Wait()
 
 	return nil
 }

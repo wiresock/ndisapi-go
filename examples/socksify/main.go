@@ -95,6 +95,10 @@ func main() {
 
 		return "", fmt.Errorf("could not find original destination")
 	})
+	if err := localProxy.Listen(); err != nil {
+		log.Println(err)
+		return
+	}
 	defer localProxy.Stop()
 
 	filter, err := D.NewSimplePacketFilter(ctx, api, adapters, nil, func(handle A.Handle, b *A.IntermediateBuffer) A.FilterAction {
@@ -211,24 +215,30 @@ func main() {
 		return
 	}
 
+	// From here on, Ctrl+C must not end the program without closing the filter.
+	osSignals := make(chan os.Signal, 1)
+	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
+
 	if err := filter.StartFilter(adapterIndex); err != nil {
 		log.Println(fmt.Errorf("Failed to start the filter: %v", err))
 		return
 	}
 	defer closeFilter(filter)
 
-	localProxy.Start(ctx)
-	{
-		osSignals := make(chan os.Signal, 1)
-		signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
-		<-osSignals
-		signal.Stop(osSignals) // the next one ends the program, even if the filter cannot be closed
+	served := make(chan error, 1)
+	go func() { served <- localProxy.Serve() }()
+
+	select {
+	case <-osSignals:
+	case err := <-served:
+		log.Println(fmt.Errorf("Transparent proxy has stopped: %v", err))
 	}
 }
 
 // closeFilter tries until the filter has stopped: if the program ends while the adapter is still filtered, nobody
-// reads its packets any more, and its traffic is blocked.
+// reads its packets any more, and its traffic is blocked. Ctrl+C ends the program anyway while this runs.
 func closeFilter(filter D.PacketFilter) {
+	signal.Reset(os.Interrupt, syscall.SIGTERM)
 	for {
 		err := filter.Close()
 		if err == nil || filter.GetFilterState() != D.FilterStateRunning {

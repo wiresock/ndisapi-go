@@ -99,22 +99,22 @@ func main() {
 		return
 	}
 
+	// From here on, Ctrl+C must not end the program without closing the filter.
+	osSignals := make(chan os.Signal, 1)
+	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
+
 	if err := filter.StartFilter(adapterIndex); err != nil {
 		log.Panic(err)
 	}
 	defer closeFilter(filter)
 
-	{
-		osSignals := make(chan os.Signal, 1)
-		signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM)
-		<-osSignals
-		signal.Stop(osSignals) // the next one ends the program, even if the filter cannot be closed
-	}
+	<-osSignals
 }
 
 // closeFilter tries until the filter has stopped: if the program ends while the adapter is still filtered, nobody
-// reads its packets any more, and its traffic is blocked.
+// reads its packets any more, and its traffic is blocked. Ctrl+C ends the program anyway while this runs.
 func closeFilter(filter D.PacketFilter) {
+	signal.Reset(os.Interrupt, syscall.SIGTERM)
 	for {
 		err := filter.Close()
 		if err == nil || filter.GetFilterState() != D.FilterStateRunning {

@@ -9,11 +9,13 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -52,16 +54,17 @@ type SocksLocalRouter struct {
 
 	ctx    context.Context // Context and cancel function for managing the router's lifecycle.
 	cancel context.CancelFunc
-	wg     sync.WaitGroup // WaitGroup to manage goroutines.
 
 	proxyMutex   sync.RWMutex        // Mutex for the proxy servers and their names. Never held while waiting for the filter.
 	proxyServers []*TransparentProxy // List of proxy servers managed by this router.
 	nameToProxy  map[string]int      // Map to associate process names with proxy indices.
 
 	ifNotifyHandle windows.Handle
-	ifIndex        int // Index of the network interface used.
+	ifIndex        int // Index of the default adapter in the list of the filter.
 	adapters       *A.TcpAdapterList
 	defaultAdapter *N.NetworkAdapterInfo
+	filtered       *N.NetworkAdapter // The adapter that is filtered, or nil.
+	retry          *time.Timer       // Follows the default adapter again after a failure.
 
 	processLookup *N.ProcessLookup // Process lookup instance.
 
@@ -313,26 +316,26 @@ func NewSocksLocalRouter(api *A.NdisApi, debug bool) (*SocksLocalRouter, error) 
 		return nil, fmt.Errorf("failed to get static filter: %v", err)
 	}
 
+	socksLocalRouter.staticFilter = staticFilter
+
 	// Add the ICMP filter to the static filters list and apply all filters
-	err = staticFilter.AddFilterBack(&D.Filter{
+	err = socksLocalRouter.addStaticFilters([]*D.Filter{{
 		Action:             A.FilterActionPass,
 		Direction:          D.PacketDirectionBoth,
 		SourceAddress:      net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
 		DestinationAddress: net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
 		Protocol:           1, // ICMP protocol
-	})
+	}})
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("failed to add the ICMP filter: %v", err)
 	}
 
-	socksLocalRouter.staticFilter = staticFilter
-
 	return socksLocalRouter, nil
 }
 
-// Close stops the router and resets the static filter. If the router cannot be stopped, it stays active, and the
-// static filter is not reset, because the proxies still need it. Close can be called again to retry.
+// Close stops the router and removes its static filters. If the router cannot be stopped, it stays active, and the
+// static filters are not removed, because the proxies still need them. Close can be called again to retry.
 func (s *SocksLocalRouter) Close() error {
 	s.Lock()
 	defer s.Unlock()
@@ -343,7 +346,10 @@ func (s *SocksLocalRouter) Close() error {
 		}
 	}
 	if s.staticFilter != nil {
-		return s.staticFilter.Close()
+		// The list only has the filters of this router. StaticFilters.Close would also remove those of others.
+		if err := s.staticFilter.RemoveFiltersIf(func(*D.Filter) bool { return true }); err != nil {
+			return fmt.Errorf("failed to remove the static filters: %w", err)
+		}
 	}
 	return nil
 }
@@ -357,27 +363,20 @@ func (s *SocksLocalRouter) Start() error {
 		return fmt.Errorf("SocksLocalRouter is already active")
 	}
 
-	for _, server := range s.servers() {
-		s.wg.Add(1)
-		go func(server *TransparentProxy) {
-			defer s.wg.Done()
-			if err := server.Start(s.ctx); err != nil {
-				log.Printf("failed to start proxy server: %v", err)
-			}
-		}(server)
+	if err := s.ctx.Err(); err != nil {
+		return fmt.Errorf("SocksLocalRouter was stopped before: %v", err)
 	}
 
-	err := s.updateNetworkConfiguration()
-	if err == nil {
-		err = s.filter.StartFilter(int(s.ifIndex))
-	}
-	if err != nil {
-		// Stop the proxy servers again.
-		s.cancel()
-		s.wg.Wait()
-		for _, server := range s.servers() {
-			server.Stop() // closes a listener that is left if the other one could not be opened
+	// The proxy servers have to be ready before connections are redirected to them.
+	for i, server := range s.servers() {
+		if err := server.Start(s.ctx); err != nil {
+			s.stopServers()
+			return fmt.Errorf("failed to start proxy server %d: %v", i, err)
 		}
+	}
+
+	if err := s.startFilter(); err != nil {
+		s.stopServers()
 		return fmt.Errorf("Failed to start filter: %v", err)
 	}
 	log.Println("Filter engine has been started using adapter: ", s.defaultAdapter.Name)
@@ -420,14 +419,33 @@ func (s *SocksLocalRouter) stop() error {
 		s.ifNotifyHandle = 0
 	}
 
+	if s.retry != nil {
+		s.retry.Stop()
+	}
+
+	s.stopServers()
+	s.cancel()
+
+	s.isActive = false
+	return nil
+}
+
+// stopServers stops all proxy servers, including those that were not started.
+func (s *SocksLocalRouter) stopServers() {
 	for _, server := range s.servers() {
 		server.Stop()
 	}
+}
 
-	s.cancel()
-	s.wg.Wait()
-
-	s.isActive = false
+// startFilter starts the packet filter on the default adapter.
+func (s *SocksLocalRouter) startFilter() error {
+	if err := s.updateNetworkConfiguration(); err != nil {
+		return err
+	}
+	if err := s.filter.StartFilter(s.ifIndex); err != nil {
+		return err
+	}
+	s.filtered = s.filter.GetInterfaceList()[s.ifIndex]
 	return nil
 }
 
@@ -437,6 +455,7 @@ func (s *SocksLocalRouter) closeFilter() error {
 	if err := s.filter.Close(); err != nil && s.filter.GetFilterState() == D.FilterStateRunning {
 		return err
 	}
+	s.filtered = nil
 	return nil
 }
 
@@ -454,14 +473,9 @@ func (s *SocksLocalRouter) IsDriverLoaded() bool {
 
 // AddSocks5Proxy adds a new SOCKS5 proxy to the router. If it fails, it removes the static filters that it has added.
 func (s *SocksLocalRouter) AddSocks5Proxy(endpoint *string) (int, error) {
-	dialer, err := socks5.NewDialer(*endpoint)
+	dialer, endpointIP, endpointPort, err := parseProxy(*endpoint)
 	if err != nil {
-		return -1, fmt.Errorf("failed to parse endpoint: %v", err)
-	}
-
-	endpointIP, endpointPort, err := parseEndpoint(dialer.ProxyAddress)
-	if err != nil {
-		return -1, fmt.Errorf("failed to parse endpoint: %v", err)
+		return -1, err
 	}
 
 	// Construct filter objects for the TCP and UDP traffic to and from the proxy server
@@ -538,13 +552,15 @@ func (s *SocksLocalRouter) AddSocks5Proxy(endpoint *string) (int, error) {
 }
 
 // addStaticFilters adds either all of the filters or none of them. A filter that cannot be removed again is part of
-// the returned error. It stays in the list and in the driver until the router is closed.
+// the returned error. It stays in the list and in the driver until the router is closed. The driver also removes the
+// filters when the process exits, so nothing is left if it is killed.
 func (s *SocksLocalRouter) addStaticFilters(filters []*D.Filter) error {
 	s.Lock()
 	defer s.Unlock()
 
 	before := len(s.staticFilter.Filters)
 	for _, filter := range filters {
+		filter.ProcessID = uint64(os.Getpid())
 		err := s.staticFilter.AddFilterBack(filter)
 		if err == nil {
 			continue
@@ -630,36 +646,52 @@ func (s *SocksLocalRouter) IsUDPProxyPort(port layers.UDPPort) bool {
 	return false
 }
 
-// updateNetworkConfiguration updates the network configuration based on the current state of the IP interfaces.
+// updateNetworkConfiguration updates the adapters of the filter and selects the default one. The filter must not be
+// running.
 func (s *SocksLocalRouter) updateNetworkConfiguration() error {
-	// Attempts to reconfigure the filter. If it fails, logs an error.
-	if err := s.filter.Reconfigure(); err != nil {
-		log.Println("Failed to update WinpkFilter network interfaces:", err)
+	for attempt := 0; attempt < 3; attempt++ {
+		// Without this, the filter would go on with outdated adapters.
+		if err := s.filter.Reconfigure(); err != nil {
+			return fmt.Errorf("failed to update the adapters of the filter: %v", err)
+		}
+
+		adapterInfo, adapters, err := N.GetNetworkAdapterInfo(s.NdisApi)
+		if err != nil {
+			return fmt.Errorf("failed to get network adapter info: %v", err)
+		}
+		if len(adapterInfo) == 0 {
+			return errors.New("no network adapters found")
+		}
+		selectedAdapter := adapterInfo[0]
+
+		defaultAdapter, err := N.GetBestInterface(adapterInfo, "8.8.8.8")
+		if err != nil {
+			log.Printf("Failed to find best network adapter: %v\n Using very first adapter: %s", err, selectedAdapter.Name)
+		} else {
+			selectedAdapter = defaultAdapter
+
+			log.Println("Detected default interface: ", defaultAdapter.Name)
+		}
+
+		// The adapters may have changed between the two queries, so an index of the second list may belong to another
+		// adapter in the one of the filter.
+		for i, adapter := range s.filter.GetInterfaceList() {
+			if isSameAdapter(adapter, selectedAdapter, adapters) {
+				s.adapters = adapters
+				s.ifIndex = i
+				s.defaultAdapter = selectedAdapter
+				return nil
+			}
+		}
 	}
+	return errors.New("the network adapters keep changing")
+}
 
-	adapterInfo, adapters, err := N.GetNetworkAdapterInfo(s.NdisApi)
-	if err != nil {
-		return fmt.Errorf("failed to get network adapter info: %v", err)
-	}
-	if len(adapterInfo) == 0 {
-		return errors.New("no network adapters found")
-	}
-	s.adapters = adapters
-	selectedAdapter := adapterInfo[0]
-
-	defaultAdapter, err := N.GetBestInterface(adapterInfo, "8.8.8.8")
-	if err != nil {
-		log.Println(fmt.Printf("Failed to find best network adapter: %v\n Using very first adapter: %s", err, selectedAdapter.Name))
-	} else {
-		selectedAdapter = defaultAdapter
-
-		log.Println("Detected default interface: ", defaultAdapter.Name)
-	}
-
-	s.ifIndex = selectedAdapter.AdapterIndex
-	s.defaultAdapter = selectedAdapter
-
-	return nil
+// isSameAdapter reports whether an adapter of the filter is the given one from another list. The driver may use a
+// handle again for another adapter, so the name has to match as well.
+func isSameAdapter(adapter *N.NetworkAdapter, info *N.NetworkAdapterInfo, adapters *A.TcpAdapterList) bool {
+	return adapter.GetAdapter() == info.AdapterHandle &&
+		adapter.InternalName == strings.TrimRight(string(adapters.AdapterNameList[info.AdapterIndex][:]), "\x00")
 }
 
 // This is a callback function to handle changes in the IP interface, typically invoked when there are network changes.
@@ -669,7 +701,8 @@ func (s *SocksLocalRouter) ipInterfaceChangedCallback(callerContext uintptr, row
 	return 0
 }
 
-// followDefaultAdapter restarts the filter if the default network adapter has changed.
+// followDefaultAdapter restarts the filter if the default network adapter has changed. If this fails, it is tried
+// again after some time, because the traffic may not be filtered until then.
 func (s *SocksLocalRouter) followDefaultAdapter() {
 	s.Lock()
 	defer s.Unlock()
@@ -677,37 +710,39 @@ func (s *SocksLocalRouter) followDefaultAdapter() {
 	if !s.isActive {
 		return
 	}
+	if s.retry != nil {
+		s.retry.Stop()
+	}
+	if err := s.switchToDefaultAdapter(); err != nil {
+		log.Println(fmt.Errorf("Failed to follow the default network adapter: %v", err))
+		s.retry = time.AfterFunc(5*time.Second, s.followDefaultAdapter)
+	}
+}
 
-	adapterInfo, _, err := N.GetNetworkAdapterInfo(s.NdisApi)
+// switchToDefaultAdapter requires the lock to be held and the router to be active.
+func (s *SocksLocalRouter) switchToDefaultAdapter() error {
+	adapterInfo, adapters, err := N.GetNetworkAdapterInfo(s.NdisApi)
 	if err != nil {
-		log.Println(fmt.Errorf("Failed to get network adapter info: %v", err))
-		return
+		return fmt.Errorf("failed to get network adapter info: %v", err)
 	}
 
 	defaultAdapter, err := N.GetBestInterface(adapterInfo, "8.8.8.8")
 	if err != nil {
+		// There will be another change when it is back.
 		log.Println(fmt.Errorf("IP Interface changed: no internet available: %v", err))
-		return
+		return nil
 	}
 
-	if defaultAdapter.AdapterIndex == s.ifIndex {
+	if s.filtered != nil && isSameAdapter(s.filtered, defaultAdapter, adapters) {
 		// nothing has changed
-		return
+		return nil
 	}
 
+	// If this fails, the previous adapter is still filtered.
 	if err := s.closeFilter(); err != nil {
-		// The previous adapter is still filtered. It is tried again on the next change.
-		log.Println(fmt.Errorf("Failed to close filter: %v", err))
-		return
+		return fmt.Errorf("failed to close filter: %v", err)
 	}
-	err = s.updateNetworkConfiguration()
-	if err == nil {
-		err = s.filter.StartFilter(int(s.ifIndex))
-	}
-	if err != nil {
-		log.Println(fmt.Errorf("Failed to restart filter: %v", err))
-		s.ifIndex = -1 // try again on the next change
-	}
+	return s.startFilter()
 }
 
 func serializePacket(b *A.IntermediateBuffer, packet gopacket.Packet) {
@@ -725,6 +760,19 @@ func serializePacket(b *A.IntermediateBuffer, packet gopacket.Packet) {
 	serializedBytes := buffer.Bytes()
 	copySize := len(serializedBytes)
 	copy(b.Buffer[:copySize], serializedBytes[:copySize])
+}
+
+// parseProxy parses the URL of a SOCKS5 proxy.
+func parseProxy(endpoint string) (*socks5.Dialer, *net.IPAddr, uint16, error) {
+	dialer, err := socks5.NewDialer(endpoint)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("failed to parse endpoint: %v", err)
+	}
+	ip, port, err := parseEndpoint(dialer.ProxyAddress)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("failed to parse endpoint: %v", err)
+	}
+	return dialer, ip, port, nil
 }
 
 // parseEndpoint parses an endpoint string into an IP address and port.
