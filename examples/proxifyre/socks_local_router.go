@@ -459,14 +459,14 @@ func (s *SocksLocalRouter) closeFilter() error {
 	return nil
 }
 
-// isFiltering asks the driver whether the adapter of the filter is really filtered. If this is not known, it returns
-// false, so that the filter is restarted.
+// isFiltering asks the driver whether the outgoing packets of the adapter still go through the filter. Other modes do not
+// redirect any connections. If the mode is not known, it returns false, so that the filter is restarted.
 func (s *SocksLocalRouter) isFiltering() bool {
 	if s.filtered == nil {
 		return false
 	}
 	mode := A.AdapterMode{AdapterHandle: s.filtered.GetAdapter()}
-	return s.NdisApi.GetAdapterMode(&mode) == nil && mode.Flags != 0
+	return s.NdisApi.GetAdapterMode(&mode) == nil && mode.Flags&A.MSTCP_FLAG_SENT_TUNNEL != 0
 }
 
 // servers returns a snapshot of the proxy servers.
