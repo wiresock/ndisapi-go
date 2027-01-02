@@ -364,6 +364,12 @@ func TestQueuedFilterInsertsPacketsIntoLastFilteredAdapter(t *testing.T) {
 			}
 		}, nil},
 		{"running", 1, func(*testing.T, *fakeDriver, *QueuedPacketFilter) {}, &second},
+		{"handle reassigned while running", 1, func(t *testing.T, d *fakeDriver, _ *QueuedPacketFilter) {
+			d.setAdapters("adapter0", "other1")
+		}, nil},
+		{"not listed while running", 1, func(t *testing.T, d *fakeDriver, _ *QueuedPacketFilter) {
+			d.setAdapters("adapter0")
+		}, &second},
 		{"closed", 1, func(t *testing.T, _ *fakeDriver, f *QueuedPacketFilter) { closeInTime(t, f) }, &second},
 		{"not listed any more", 1, func(t *testing.T, d *fakeDriver, f *QueuedPacketFilter) {
 			closeInTime(t, f)

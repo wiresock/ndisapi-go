@@ -207,19 +207,20 @@ func (f *QueuedPacketFilter) insertionTarget() (A.Handle, error) {
 	if target == nil {
 		return A.Handle{}, errNotStarted
 	}
-	// The adapter may have been gone for a long time if the filter is stopped. A running filter does not query the
-	// adapters for each packet.
-	if f.filterState.load() != FilterStateRunning {
-		if _, err := checkHandle(target); err != nil {
-			return A.Handle{}, fmt.Errorf("failed to insert a packet into adapter %s: %w", target.InternalName, err)
-		}
+	// A running filter does not notice that its adapter is gone, and an adapter change event would come too late. So ask
+	// the driver each time.
+	if _, err := checkHandle(target); err != nil {
+		return A.Handle{}, fmt.Errorf("failed to insert a packet into adapter %s: %w", target.InternalName, err)
 	}
 	return target.GetAdapter(), nil
 }
 
 // InsertPacketToMstcp inserts a packet into the inbound network flow of the adapter that the filter is running on, or
 // was running on last. A failed StartFilter does not change this adapter. It is an error if the filter has never been
-// running, or if it is stopped and the driver has given the handle of the adapter to another one.
+// running, or if the driver has given the handle of the adapter to another one.
+//
+// This is checked for each packet, which takes another driver request. To insert many packets, it is faster to check the
+// adapter once with GetTcpipBoundAdaptersInfo and to use SendPacketsToMstcp.
 func (f *QueuedPacketFilter) InsertPacketToMstcp(packetData *A.IntermediateBuffer) error {
 	target, err := f.insertionTarget()
 	if err != nil {
@@ -236,7 +237,7 @@ func (f *QueuedPacketFilter) InsertPacketToMstcp(packetData *A.IntermediateBuffe
 }
 
 // InsertPacketToAdapter inserts a packet into the outbound network flow of an adapter. This is the same adapter as for
-// InsertPacketToMstcp, with the same errors.
+// InsertPacketToMstcp, with the same errors and the same check. SendPacketsToAdapter is faster for many packets.
 func (f *QueuedPacketFilter) InsertPacketToAdapter(packetData *A.IntermediateBuffer) error {
 	target, err := f.insertionTarget()
 	if err != nil {
