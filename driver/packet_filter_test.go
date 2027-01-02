@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -254,9 +255,23 @@ func TestFiltersDoNotUseTheReturnedInterfaceList(t *testing.T) {
 	})
 }
 
-// handleCount returns the number of handles that this process has open. It tries the possible values, because
-// GetProcessHandleCount does not work under Wine.
-func handleCount() int {
+// handleCount returns the number of handles that this process has open.
+func handleCount(t *testing.T) int {
+	t.Helper()
+	if windows.NewLazySystemDLL("ntdll.dll").NewProc("wine_get_version").Find() == nil {
+		return wineHandleCount()
+	}
+	var count uint32
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessHandleCount")
+	if ok, _, err := proc.Call(uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&count))); ok == 0 || count == 0 {
+		t.Fatalf("GetProcessHandleCount returned %d: %v", count, err)
+	}
+	return int(count)
+}
+
+// wineHandleCount tries the possible values, because GetProcessHandleCount does not work under Wine. Windows may end the
+// process for this.
+func wineHandleCount() int {
 	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetHandleInformation")
 	count := 0
 	for handle := uintptr(4); handle < 1<<14; handle += 4 {
@@ -269,21 +284,25 @@ func handleCount() int {
 }
 
 func TestFiltersReleaseEvents(t *testing.T) {
-	const runs = 40
-	// The Go runtime opens a few handles for its threads, so a small increase is normal.
+	// The Go runtime opens a few handles for each of its threads. So limit their number, start most of them before
+	// counting, and do enough runs to tell a lost handle per run from a few new threads.
+	const warmUps, runs, limit = 10, 100, 50
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
 	expect := func(t *testing.T, what string, run func()) {
 		t.Helper()
-		run()
-		before := handleCount()
+		for i := 0; i < warmUps; i++ {
+			run()
+		}
+		before := handleCount(t)
 		for i := 0; i < runs; i++ {
 			run()
 		}
-		after := handleCount()
-		for deadline := time.Now().Add(2 * time.Second); after >= before+runs/2 && time.Now().Before(deadline); {
+		after := handleCount(t)
+		for deadline := time.Now().Add(2 * time.Second); after >= before+limit && time.Now().Before(deadline); {
 			time.Sleep(10 * time.Millisecond) // some are released in the background
-			after = handleCount()
+			after = handleCount(t)
 		}
-		if after >= before+runs/2 {
+		if after >= before+limit {
 			t.Errorf("%s %d times: %d handles, then %d", what, runs, before, after)
 		}
 	}

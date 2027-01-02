@@ -3,6 +3,7 @@
 package driver
 
 import (
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -38,11 +39,27 @@ type fakeDriver struct {
 // TestMain keeps the tests away from a driver that is installed on the computer. A filter that a failed test
 // left running retries in the background, also after the fake driver of that test is gone.
 func TestMain(m *testing.M) {
+	checkHandlesStrictly()
 	winio.DeviceIoControl = func(windows.Handle, uint32, *byte, uint32, *byte, uint32, *uint32, *windows.Overlapped) error {
 		return windows.ERROR_ACCESS_DENIED
 	}
 	openDriver = func() (*A.NdisApi, error) { return nil, windows.ERROR_ACCESS_DENIED }
 	os.Exit(m.Run())
+}
+
+// checkHandlesStrictly lets Windows end the process if it uses an invalid handle. Some systems do this anyway, so it
+// should also show up on the others.
+func checkHandlesStrictly() {
+	const (
+		processStrictHandleCheckPolicy         = 3
+		raiseExceptionOnInvalidHandleReference = 1 << 0
+		handleExceptionsPermanentlyEnabled     = 1 << 1
+	)
+	flags := uint32(raiseExceptionOnInvalidHandleReference | handleExceptionsPermanentlyEnabled)
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("SetProcessMitigationPolicy")
+	if ok, _, err := proc.Call(processStrictHandleCheckPolicy, uintptr(unsafe.Pointer(&flags)), unsafe.Sizeof(flags)); ok == 0 {
+		fmt.Println("invalid handles are not checked strictly:", err)
+	}
 }
 
 func newFakeDriver(t *testing.T, adapterNames ...string) *fakeDriver {
