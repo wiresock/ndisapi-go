@@ -49,7 +49,7 @@ type FastIOPacketFilter struct {
 	filterOutgoingPacket func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction
 	filterState          FilterState
 	networkInterfaces    []*N.NetworkAdapter
-	adapter              int
+	active               *N.NetworkAdapter // the filtered adapter, or the last one if stopped
 
 	packetBuffer []A.IntermediateBuffer
 
@@ -117,14 +117,13 @@ func (f *FastIOPacketFilter) initFilter() error {
 	}
 
 	const mode = A.MSTCP_FLAG_SENT_TUNNEL | A.MSTCP_FLAG_RECV_TUNNEL
-	adapter := f.networkInterfaces[f.adapter]
 	if f.waitOnPoll {
-		return activateAdapter(adapter, mode)
+		return activateAdapter(f.active, mode)
 	}
-	if _, err := checkHandle(adapter); err != nil {
+	if _, err := checkHandle(f.active); err != nil {
 		return err
 	}
-	return adapter.SetMode(mode)
+	return f.active.SetMode(mode)
 }
 
 // release frees the shared memory and the buffers. The worker must not be running.
@@ -154,11 +153,13 @@ func (f *FastIOPacketFilter) section(i int) unsafe.Pointer {
 
 // GetInterfaceList returns the adapters that the index given to StartFilter refers to, in the same order. They are
 // those given to the constructor or found by the last Reconfigure call. An index from another list may belong to a
-// different adapter. It must not be called from the packet callbacks.
+// different adapter. The result is a copy, so changing it does not affect the filter.
+//
+// GetInterfaceList must not be called from the packet callbacks.
 func (f *FastIOPacketFilter) GetInterfaceList() []*N.NetworkAdapter {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
-	return f.networkInterfaces
+	return withoutEvents(f.networkInterfaces)
 }
 
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
@@ -196,10 +197,16 @@ func (f *FastIOPacketFilter) StartFilter(adapterIdx int) error {
 		return errNotStopped
 	}
 
-	f.adapter = adapterIdx
+	active, err := withEvent(f.networkInterfaces[adapterIdx])
+	if err != nil {
+		f.filterState.store(FilterStateStopped)
+		return err
+	}
+	f.active = active
 
 	if err := f.initFilter(); err != nil {
 		f.release()
+		_ = f.active.CloseEvent()
 		f.filterState.store(FilterStateStopped)
 		return err
 	}
@@ -232,16 +239,16 @@ func (f *FastIOPacketFilter) Close() error {
 		return errNotRunning
 	}
 
-	adapter := f.networkInterfaces[f.adapter]
-	if err := restoreAdapter(adapter); err != nil {
+	if err := restoreAdapter(f.active); err != nil {
 		f.filterState.store(FilterStateRunning)
 		return err
 	}
 
 	// Cancel first: the event is signaled only once to wake the worker up.
 	f.cancel()
-	_ = adapter.SignalEvent()
+	_ = f.active.SignalEvent()
 	f.wg.Wait()
+	_ = f.active.CloseEvent()
 	f.release()
 	f.filterState.store(FilterStateStopped)
 	return nil
@@ -302,10 +309,10 @@ func (f *FastIOPacketFilter) filterWorkingThread(ctx context.Context) {
 				runtime.Gosched()
 				continue
 			}
-			if _, err := f.networkInterfaces[f.adapter].WaitEvent(windows.INFINITE); err != nil {
+			if _, err := f.active.WaitEvent(windows.INFINITE); err != nil {
 				return
 			}
-			if err := f.networkInterfaces[f.adapter].ResetEvent(); err != nil {
+			if err := f.active.ResetEvent(); err != nil {
 				return
 			}
 			continue

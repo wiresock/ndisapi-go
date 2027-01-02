@@ -40,8 +40,11 @@ func (s *FilterState) transition(from, to FilterState) bool {
 	return atomic.CompareAndSwapUint32((*uint32)(s), uint32(from), uint32(to))
 }
 
-// newNetworkInterfaces wraps every listed adapter. All of them share packetEvent unless it is nil.
+// newNetworkInterfaces wraps every listed adapter. All of them share packetEvent, or have no event if it is nil.
 func newNetworkInterfaces(api *A.NdisApi, adapters *A.TcpAdapterList, packetEvent *windows.Handle) []*N.NetworkAdapter {
+	if packetEvent == nil {
+		packetEvent = new(windows.Handle)
+	}
 	var networkInterfaces []*N.NetworkAdapter
 	for i := 0; i < int(adapters.AdapterCount); i++ {
 		name := string(adapters.AdapterNameList[i][:])
@@ -64,6 +67,22 @@ func newNetworkInterfaces(api *A.NdisApi, adapters *A.TcpAdapterList, packetEven
 	}
 
 	return networkInterfaces
+}
+
+// withoutEvents returns copies of the adapters for the caller of GetInterfaceList. Changing them must not affect the
+// filter: it would restore the wrong adapter, for example.
+func withoutEvents(adapters []*N.NetworkAdapter) []*N.NetworkAdapter {
+	var result []*N.NetworkAdapter
+	for _, adapter := range adapters {
+		result = append(result, adapter.WithoutEvent())
+	}
+	return result
+}
+
+// withEvent returns a copy of an adapter that has a packet event of its own, which must be released with CloseEvent.
+func withEvent(adapter *N.NetworkAdapter) (*N.NetworkAdapter, error) {
+	return N.NewNetworkAdapter(adapter.API, adapter.GetAdapter(), adapter.HardwareAddr, adapter.InternalName,
+		adapter.FriendlyName, adapter.Medium, adapter.MTU, nil)
 }
 
 // An adapter in the tunnel mode blocks its traffic unless somebody reads its packets. All packet filters

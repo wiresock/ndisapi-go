@@ -3,6 +3,7 @@
 package netlib
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -32,9 +33,12 @@ type NetworkAdapter struct {
 	NdisWanType  NdisWanType
 
 	packetEvent *A.SafeEvent
+	ownsEvent   bool // the event was created by NewNetworkAdapter
 }
 
-// NewNetworkAdapter constructs a NetworkAdapter instance using the provided parameters.
+// NewNetworkAdapter constructs a NetworkAdapter instance using the provided parameters. If packetEventHandle is nil,
+// it creates a packet event, which has to be released with CloseEvent. Otherwise the event belongs to the caller. A
+// zero handle means that the adapter has no event.
 func NewNetworkAdapter(api *A.NdisApi, adapterHandle A.Handle, macAddr MacAddress, internalName, friendlyName string, medium uint32, mtu uint16, packetEventHandle *windows.Handle) (*NetworkAdapter, error) {
 	// The name may come as is from the NUL-padded TcpAdapterList.
 	internalName = strings.TrimRight(internalName, "\x00")
@@ -57,7 +61,7 @@ func NewNetworkAdapter(api *A.NdisApi, adapterHandle A.Handle, macAddr MacAddres
 		if err != nil {
 			return nil, fmt.Errorf("error creating event for adapter: %s", err.Error())
 		}
-		adapter.packetEvent = A.NewSafeEvent(eventHandle)
+		adapter.packetEvent, adapter.ownsEvent = A.NewSafeEvent(eventHandle), true
 	} else {
 		adapter.packetEvent = A.NewSafeEvent(*packetEventHandle)
 	}
@@ -74,6 +78,22 @@ func NewNetworkAdapter(api *A.NdisApi, adapterHandle A.Handle, macAddr MacAddres
 	}
 
 	return adapter, nil
+}
+
+// WithoutEvent returns a copy for information. It has no packet event, and changing it does not affect the original.
+func (na *NetworkAdapter) WithoutEvent() *NetworkAdapter {
+	result := *na
+	result.packetEvent, result.ownsEvent = A.NewSafeEvent(0), false
+	return &result
+}
+
+// CloseEvent releases the packet event if NewNetworkAdapter has created it. It does not change anything in the
+// driver, so call Close before if the adapter is filtered. The event must not be in use.
+func (na *NetworkAdapter) CloseEvent() error {
+	if !na.ownsEvent {
+		return nil
+	}
+	return na.packetEvent.Close()
 }
 
 // WaitEvent waits for the network interface event to be signaled.
@@ -96,6 +116,9 @@ func (na *NetworkAdapter) ResetEvent() error {
 
 // SetPacketEvent submits the packet event into the driver.
 func (na *NetworkAdapter) SetPacketEvent() error {
+	if !na.packetEvent.IsValid() {
+		return errors.New("the adapter has no packet event") // the driver would remove the one that is set
+	}
 	return na.API.SetPacketEvent(na.CurrentMode.AdapterHandle, *na.packetEvent.Get())
 }
 

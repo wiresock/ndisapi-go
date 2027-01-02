@@ -4,6 +4,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"reflect"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	A "github.com/wiresock/ndisapi-go/v2"
+	"github.com/wiresock/ndisapi-go/v2/internal/winio"
 	N "github.com/wiresock/ndisapi-go/v2/netlib"
 )
 
@@ -216,6 +218,166 @@ func TestSingleFiltersReturnTheirInterfaceList(t *testing.T) {
 		d.expectModes(t, 0, 0, tunnelMode)
 		closeInTime(t, filter)
 	})
+}
+
+// The caller may change the returned list and its adapters, for example sort them, also while the filter is running.
+func TestFiltersDoNotUseTheReturnedInterfaceList(t *testing.T) {
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		list := filter.PacketFilter.(interface{ GetInterfaceList() []*N.NetworkAdapter }).GetInterfaceList
+		change := func() {
+			adapters := list()
+			adapters[0], adapters[1] = adapters[1], adapters[0]
+			for _, adapter := range adapters {
+				if adapter.SetPacketEvent() == nil || adapter.SignalEvent() == nil || adapter.CloseEvent() != nil {
+					t.Error("the returned adapter has a packet event")
+				}
+				adapter.InternalName, adapter.CurrentMode.AdapterHandle = "changed", A.Handle{'9'}
+			}
+		}
+		change()
+		if err := filter.start(); err != nil {
+			t.Fatal(err)
+		}
+		event := d.event(testAdapter)
+		change()
+		if d.event(testAdapter) != event {
+			t.Error("the packet event in the driver has changed")
+		}
+		if got := list(); got[0].InternalName != "adapter0" || got[1].GetAdapter() != (A.Handle{'1'}) {
+			t.Error("the list of the filter has changed")
+		}
+		closeInTime(t, filter)
+		d.expectModes(t, 0, 0)
+		if d.flushCount(testAdapter) != 1 || d.flushCount(A.Handle{'1'}) != 0 {
+			t.Errorf("flushes = %v", d.flushes)
+		}
+	})
+}
+
+// handleCount returns the number of handles that this process has open. It tries the possible values, because
+// GetProcessHandleCount does not work under Wine.
+func handleCount() int {
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetHandleInformation")
+	count := 0
+	for handle := uintptr(4); handle < 1<<14; handle += 4 {
+		var flags uint32
+		if ok, _, _ := proc.Call(handle, uintptr(unsafe.Pointer(&flags))); ok != 0 {
+			count++
+		}
+	}
+	return count
+}
+
+func TestFiltersReleaseEvents(t *testing.T) {
+	const runs = 40
+	// The Go runtime opens a few handles for its threads, so a small increase is normal.
+	expect := func(t *testing.T, what string, run func()) {
+		t.Helper()
+		run()
+		before := handleCount()
+		for i := 0; i < runs; i++ {
+			run()
+		}
+		after := handleCount()
+		for deadline := time.Now().Add(2 * time.Second); after >= before+runs/2 && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond) // some are released in the background
+			after = handleCount()
+		}
+		if after >= before+runs/2 {
+			t.Errorf("%s %d times: %d handles, then %d", what, runs, before, after)
+		}
+	}
+	forEachFilter(t, func(t *testing.T, d *fakeDriver, _ context.Context, _ context.CancelFunc, filter testFilter, _ *int32) {
+		expect(t, "reconfiguring", func() {
+			if err := filter.Reconfigure(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		expect(t, "starting and closing", func() {
+			if err := filter.start(); err != nil {
+				t.Fatal(err)
+			}
+			closeInTime(t, filter)
+		})
+		d.fail(A.IOCTL_NDISRD_SET_ADAPTER_MODE, A.Handle{})
+		expect(t, "failing to start", func() {
+			if filter.start() == nil {
+				t.Fatal("filter was started")
+			}
+		})
+	})
+	t.Run("multi filter of a canceled context", func(t *testing.T) {
+		d := newFakeDriver(t, "adapter0", "adapter1")
+		for _, closeFirst := range []bool{true, false} {
+			expect(t, fmt.Sprintf("creating and canceling (closed first: %v)", closeFirst), func() {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				filter, err := NewQueuedMultiInterfacePacketFilter(ctx, &A.NdisApi{}, d.adapterList(), passMulti, passMulti)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := filter.StartFilter(0); err != nil {
+					t.Fatal(err)
+				}
+				if closeFirst {
+					closeInTime(t, filter)
+				}
+				cancel()
+				eventually(t, "the filter is stopped", func() bool { return filter.GetFilterState() == FilterStateStopped })
+			})
+		}
+	})
+}
+
+// It is the filtered adapter, also if the list was updated since.
+func TestQueuedFilterInsertsPacketsIntoFilteredAdapter(t *testing.T) {
+	d := newFakeDriver(t, "adapter0", "adapter1")
+	pass := func(A.Handle, *A.IntermediateBuffer) A.FilterAction { return A.FilterActionPass }
+	filter, err := NewQueuedPacketFilter(context.Background(), &A.NdisApi{}, d.adapterList(), pass, pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targets []A.Handle
+	ioControl := winio.DeviceIoControl
+	winio.DeviceIoControl = func(h windows.Handle, code uint32, in *byte, sizeIn uint32, out *byte, sizeOut uint32, returned *uint32, o *windows.Overlapped) error {
+		if code == A.IOCTL_NDISRD_SEND_PACKET_TO_ADAPTER || code == A.IOCTL_NDISRD_SEND_PACKET_TO_MSTCP {
+			targets = append(targets, (*A.EtherRequest)(unsafe.Pointer(in)).AdapterHandle)
+			return nil
+		}
+		return ioControl(h, code, in, sizeIn, out, sizeOut, returned, o)
+	}
+	insert := func() error {
+		if err := filter.InsertPacketToAdapter(&A.IntermediateBuffer{}); err != nil {
+			return err
+		}
+		return filter.InsertPacketToMstcp(&A.IntermediateBuffer{})
+	}
+	if err := filter.StartFilter(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(); err != nil {
+		t.Fatal(err)
+	}
+	closeInTime(t, filter)
+	d.setAdapters("adapter0")
+	if err := filter.Reconfigure(); err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range targets {
+		if target != (A.Handle{'1'}) {
+			t.Errorf("packets were inserted into %v", targets)
+			break
+		}
+	}
+	if filter, err = NewQueuedPacketFilter(context.Background(), &A.NdisApi{}, &A.TcpAdapterList{}, pass, pass); err != nil {
+		t.Fatal(err)
+	}
+	if insert() == nil {
+		t.Error("a packet was inserted without an adapter")
+	}
 }
 
 func TestMultiFilterFollowsAdapterChanges(t *testing.T) {

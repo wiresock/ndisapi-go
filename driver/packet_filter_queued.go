@@ -25,7 +25,7 @@ type QueuedPacketFilter struct {
 	filterOutgoingPacket func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction
 	filterState          FilterState
 	networkInterfaces    []*N.NetworkAdapter
-	adapter              int
+	active               *N.NetworkAdapter // the filtered adapter, or the last one if stopped
 
 	wg        sync.WaitGroup
 	cancel    context.CancelFunc
@@ -47,7 +47,6 @@ func NewQueuedPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpA
 		filterIncomingPacket: in,
 		filterOutgoingPacket: out,
 		filterState:          FilterStateStopped,
-		adapter:              0,
 
 		packetReadChan:         make(chan *PacketBlock, A.MaximumPacketBlock),
 		packetProcessChan:      make(chan *PacketBlock, A.MaximumPacketBlock),
@@ -56,6 +55,9 @@ func NewQueuedPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpA
 	}
 
 	filter.networkInterfaces = newNetworkInterfaces(api, adapters, nil)
+	if len(filter.networkInterfaces) > 0 {
+		filter.active = filter.networkInterfaces[0]
+	}
 
 	return filter, nil
 }
@@ -63,7 +65,7 @@ func NewQueuedPacketFilter(ctx context.Context, api *A.NdisApi, adapters *A.TcpA
 // initFilter initializes the filter and associated data structures required for packet filtering.
 func (f *QueuedPacketFilter) initFilter() error {
 	for i := 0; i < A.MaximumBlockNum; i++ {
-		packetBlock := NewPacketBlock(f.networkInterfaces[f.adapter].GetAdapter())
+		packetBlock := NewPacketBlock(f.active.GetAdapter())
 		f.packetReadChan <- packetBlock
 	}
 
@@ -74,7 +76,7 @@ func (f *QueuedPacketFilter) initFilter() error {
 	if f.filterIncomingPacket != nil {
 		mode |= A.MSTCP_FLAG_RECV_TUNNEL
 	}
-	if err := activateAdapter(f.networkInterfaces[f.adapter], mode); err != nil {
+	if err := activateAdapter(f.active, mode); err != nil {
 		f.drainQueues()
 		return err
 	}
@@ -95,11 +97,13 @@ func (f *QueuedPacketFilter) drainQueues() {
 
 // GetInterfaceList returns the adapters that the index given to StartFilter refers to, in the same order. They are
 // those given to the constructor or found by the last Reconfigure call. An index from another list may belong to a
-// different adapter. It must not be called from the packet callbacks.
+// different adapter. The result is a copy, so changing it does not affect the filter.
+//
+// GetInterfaceList must not be called from the packet callbacks.
 func (f *QueuedPacketFilter) GetInterfaceList() []*N.NetworkAdapter {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
-	return f.networkInterfaces
+	return withoutEvents(f.networkInterfaces)
 }
 
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
@@ -137,9 +141,15 @@ func (f *QueuedPacketFilter) StartFilter(adapter int) error {
 		return errNotStopped
 	}
 
-	f.adapter = adapter
+	active, err := withEvent(f.networkInterfaces[adapter])
+	if err != nil {
+		f.filterState.store(FilterStateStopped)
+		return err
+	}
+	f.active = active
 
 	if err := f.initFilter(); err != nil {
+		_ = f.active.CloseEvent()
 		f.filterState.store(FilterStateStopped)
 		return err
 	}
@@ -174,25 +184,28 @@ func (f *QueuedPacketFilter) Close() error {
 		return errNotRunning
 	}
 
-	adapter := f.networkInterfaces[f.adapter]
-	if err := restoreAdapter(adapter); err != nil {
+	if err := restoreAdapter(f.active); err != nil {
 		f.filterState.store(FilterStateRunning)
 		return err
 	}
 
 	// Cancel first: the event is signaled only once to wake the worker up.
 	f.cancel()
-	_ = adapter.SignalEvent()
+	_ = f.active.SignalEvent()
 	f.wg.Wait()
+	_ = f.active.CloseEvent()
 	f.drainQueues()
 	f.filterState.store(FilterStateStopped)
 	return nil
 }
 
-// InsertPacketToMstcp inserts a packet into the inbound network flow.
+// InsertPacketToMstcp inserts a packet into the inbound network flow of the filtered adapter.
 func (f *QueuedPacketFilter) InsertPacketToMstcp(packetData *A.IntermediateBuffer) error {
+	if f.active == nil {
+		return errNoAdapters
+	}
 	request := &A.EtherRequest{
-		AdapterHandle: f.networkInterfaces[f.adapter].GetAdapter(),
+		AdapterHandle: f.active.GetAdapter(),
 		EthernetPacket: A.EthernetPacket{
 			Buffer: packetData,
 		},
@@ -201,10 +214,13 @@ func (f *QueuedPacketFilter) InsertPacketToMstcp(packetData *A.IntermediateBuffe
 	return f.SendPacketToMstcp(request)
 }
 
-// InsertPacketToAdapter inserts a packet into the outbound network flow.
+// InsertPacketToAdapter inserts a packet into the outbound network flow of the filtered adapter.
 func (f *QueuedPacketFilter) InsertPacketToAdapter(packetData *A.IntermediateBuffer) error {
+	if f.active == nil {
+		return errNoAdapters
+	}
 	request := &A.EtherRequest{
-		AdapterHandle: f.networkInterfaces[f.adapter].GetAdapter(),
+		AdapterHandle: f.active.GetAdapter(),
 		EthernetPacket: A.EthernetPacket{
 			Buffer: packetData,
 		},
@@ -228,11 +244,11 @@ func (q *QueuedPacketFilter) packetRead(ctx context.Context) {
 
 		// Read before waiting: the previous batch may have left packets in the driver queue.
 		for q.ReadPackets(readRequest) != nil || readRequest.PacketsSuccess == 0 {
-			if _, err := q.networkInterfaces[q.adapter].WaitEvent(windows.INFINITE); err != nil {
+			if _, err := q.active.WaitEvent(windows.INFINITE); err != nil {
 				return
 			}
 
-			if err := q.networkInterfaces[q.adapter].ResetEvent(); err != nil {
+			if err := q.active.ResetEvent(); err != nil {
 				return
 			}
 

@@ -28,7 +28,7 @@ type SimplePacketFilter struct {
 	filterOutgoingPacket func(handle A.Handle, buffer *A.IntermediateBuffer) A.FilterAction
 	filterState          FilterState
 	networkInterfaces    []*N.NetworkAdapter
-	adapter              int
+	active               *N.NetworkAdapter // the filtered adapter, or the last one if stopped
 
 	wg        sync.WaitGroup
 	cancel    context.CancelFunc
@@ -68,7 +68,7 @@ func (f *SimplePacketFilter) initFilter() error {
 	writeAdapterRequest := (*A.EtherMultiRequest)(unsafe.Pointer(f.writeAdapterRequest))
 	writeMstcpRequest := (*A.EtherMultiRequest)(unsafe.Pointer(f.writeMstcpRequest))
 
-	adapterHandle := f.networkInterfaces[f.adapter].GetAdapter()
+	adapterHandle := f.active.GetAdapter()
 	readRequest.AdapterHandle = adapterHandle
 	writeAdapterRequest.AdapterHandle = adapterHandle
 	writeMstcpRequest.AdapterHandle = adapterHandle
@@ -81,16 +81,18 @@ func (f *SimplePacketFilter) initFilter() error {
 		readRequest.EthernetPackets[i].Buffer = &f.packetBuffer[i]
 	}
 
-	return activateAdapter(f.networkInterfaces[f.adapter], A.MSTCP_FLAG_SENT_TUNNEL|A.MSTCP_FLAG_RECV_TUNNEL)
+	return activateAdapter(f.active, A.MSTCP_FLAG_SENT_TUNNEL|A.MSTCP_FLAG_RECV_TUNNEL)
 }
 
 // GetInterfaceList returns the adapters that the index given to StartFilter refers to, in the same order. They are
 // those given to the constructor or found by the last Reconfigure call. An index from another list may belong to a
-// different adapter. It must not be called from the packet callbacks.
+// different adapter. The result is a copy, so changing it does not affect the filter.
+//
+// GetInterfaceList must not be called from the packet callbacks.
 func (f *SimplePacketFilter) GetInterfaceList() []*N.NetworkAdapter {
 	f.closeLock.Lock()
 	defer f.closeLock.Unlock()
-	return f.networkInterfaces
+	return withoutEvents(f.networkInterfaces)
 }
 
 // Reconfigure updates available network interfaces. Should be called when the filter is inactive.
@@ -128,9 +130,15 @@ func (f *SimplePacketFilter) StartFilter(adapterIdx int) error {
 		return errNotStopped
 	}
 
-	f.adapter = adapterIdx
+	active, err := withEvent(f.networkInterfaces[adapterIdx])
+	if err != nil {
+		f.filterState.store(FilterStateStopped)
+		return err
+	}
+	f.active = active
 
 	if err := f.initFilter(); err != nil {
+		_ = f.active.CloseEvent()
 		f.filterState.store(FilterStateStopped)
 		return err
 	}
@@ -163,16 +171,16 @@ func (f *SimplePacketFilter) Close() error {
 		return errNotRunning
 	}
 
-	adapter := f.networkInterfaces[f.adapter]
-	if err := restoreAdapter(adapter); err != nil {
+	if err := restoreAdapter(f.active); err != nil {
 		f.filterState.store(FilterStateRunning)
 		return err
 	}
 
 	// Cancel first: the event is signaled only once to wake the worker up.
 	f.cancel()
-	_ = adapter.SignalEvent()
+	_ = f.active.SignalEvent()
 	f.wg.Wait()
+	_ = f.active.CloseEvent()
 	f.filterState.store(FilterStateStopped)
 	return nil
 }
@@ -185,11 +193,11 @@ func (f *SimplePacketFilter) filterWorkingThread(ctx context.Context) {
 	writeMstcpRequest := (*A.EtherMultiRequest)(unsafe.Pointer(f.writeMstcpRequest))
 
 	for ctx.Err() == nil {
-		if _, err := f.networkInterfaces[f.adapter].WaitEvent(windows.INFINITE); err != nil {
+		if _, err := f.active.WaitEvent(windows.INFINITE); err != nil {
 			return
 		}
 
-		if err := f.networkInterfaces[f.adapter].ResetEvent(); err != nil {
+		if err := f.active.ResetEvent(); err != nil {
 			return
 		}
 

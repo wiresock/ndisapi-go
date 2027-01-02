@@ -96,12 +96,26 @@ func NewQueuedMultiInterfacePacketFilter(ctx context.Context, api *A.NdisApi, ad
 		_ = filter.packetEvent.Close()
 		return nil, err
 	}
-	go filter.monitorAdapterChanges()
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		filter.monitorAdapterChanges()
+	}()
 	if ctx.Done() != nil {
-		// Wake the monitor up so that it can exit.
+		// Wake the monitor up so that it can exit, and release the events. The filter cannot be started any more.
 		go func() {
 			<-ctx.Done()
 			_ = filter.adapterEvent.Signal()
+			<-monitorDone
+			_ = filter.adapterEvent.Close()
+
+			filter.closeLock.Lock()
+			defer filter.closeLock.Unlock()
+			filter.Lock()
+			defer filter.Unlock()
+			if filter.filterState.load() == FilterStateStopped { // otherwise stop does this
+				_ = filter.packetEvent.Close()
+			}
 		}()
 	}
 
@@ -472,6 +486,9 @@ func (f *QueuedMultiInterfacePacketFilter) stop() error {
 		}
 	}
 	f.filterState.store(FilterStateStopped)
+	if f.ctx.Err() != nil {
+		_ = f.packetEvent.Close()
+	}
 	return nil
 }
 
@@ -619,9 +636,10 @@ func (f *QueuedMultiInterfacePacketFilter) GetFilterState() FilterState {
 }
 
 // GetInterfaceList retrieves the list of all network interfaces available for packet filtering. It follows
-// adapter changes, so call Reconfigure first to use its indexes for StartFilter.
+// adapter changes, so call Reconfigure first to use its indexes for StartFilter. The result is a copy, so changing
+// it does not affect the filter.
 func (f *QueuedMultiInterfacePacketFilter) GetInterfaceList() []*N.NetworkAdapter {
 	f.Lock()
 	defer f.Unlock()
-	return f.networkInterfaces
+	return withoutEvents(f.networkInterfaces)
 }

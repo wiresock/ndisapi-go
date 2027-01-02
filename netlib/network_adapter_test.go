@@ -95,3 +95,39 @@ func TestNetworkAdapterQueriesItsOwnMode(t *testing.T) {
 		t.Errorf("mode = %+v", mode)
 	}
 }
+
+func TestNetworkAdapterReleasesOnlyItsOwnEvent(t *testing.T) {
+	event, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(event)
+	shared, err := NewNetworkAdapter(&A.NdisApi{}, A.Handle{1}, MacAddress{}, "name", "name", 0, 1500, &event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.CloseEvent(); err != nil {
+		t.Error(err)
+	}
+	if err := shared.SignalEvent(); err != nil {
+		t.Errorf("the event of the caller was closed: %v", err)
+	}
+
+	own, err := NewNetworkAdapter(&A.NdisApi{}, A.Handle{1}, MacAddress{}, "name", "name", 0, 1500, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := own.WithoutEvent()
+	if info.SignalEvent() == nil || info.SetPacketEvent() == nil || info.CloseEvent() != nil || info.InternalName != "name" {
+		t.Error("the copy has an event")
+	}
+	if err := own.SignalEvent(); err != nil {
+		t.Errorf("the original has lost its event: %v", err)
+	}
+	if err := own.CloseEvent(); err != nil {
+		t.Error(err)
+	}
+	if own.SignalEvent() == nil || own.CloseEvent() != nil {
+		t.Error("the event was not released")
+	}
+}
