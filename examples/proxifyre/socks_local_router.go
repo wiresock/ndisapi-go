@@ -63,7 +63,7 @@ type SocksLocalRouter struct {
 	ifIndex        int // Index of the default adapter in the list of the filter.
 	adapters       *A.TcpAdapterList
 	defaultAdapter *N.NetworkAdapterInfo
-	filtered       *N.NetworkAdapter // The adapter that is filtered, or nil.
+	filtered       *N.NetworkAdapter // The adapter of the running filter, or nil. See isFiltering.
 	retry          *time.Timer       // Follows the default adapter again after a failure.
 
 	processLookup *N.ProcessLookup // Process lookup instance.
@@ -459,6 +459,16 @@ func (s *SocksLocalRouter) closeFilter() error {
 	return nil
 }
 
+// isFiltering asks the driver whether the adapter of the filter is really filtered. If this is not known, it returns
+// false, so that the filter is restarted.
+func (s *SocksLocalRouter) isFiltering() bool {
+	if s.filtered == nil {
+		return false
+	}
+	mode := A.AdapterMode{AdapterHandle: s.filtered.GetAdapter()}
+	return s.NdisApi.GetAdapterMode(&mode) == nil && mode.Flags != 0
+}
+
 // servers returns a snapshot of the proxy servers.
 func (s *SocksLocalRouter) servers() []*TransparentProxy {
 	s.proxyMutex.RLock()
@@ -728,8 +738,8 @@ func (s *SocksLocalRouter) tryDefaultAdapter(delay time.Duration) {
 	}
 }
 
-// switchToDefaultAdapter requires the lock to be held and the router to be active. It only returns nil if a filter is
-// running on the default adapter, or if there is none at the moment and a filter is still running.
+// switchToDefaultAdapter requires the lock to be held and the router to be active. It only returns nil if the
+// default adapter is filtered, or if there is none at the moment and another one is still filtered.
 func (s *SocksLocalRouter) switchToDefaultAdapter() error {
 	adapterInfo, adapters, err := N.GetNetworkAdapterInfo(s.NdisApi)
 	if err != nil {
@@ -738,7 +748,7 @@ func (s *SocksLocalRouter) switchToDefaultAdapter() error {
 
 	defaultAdapter, err := N.GetBestInterface(adapterInfo, "8.8.8.8")
 	if err != nil {
-		if s.filtered == nil || errors.Is(err, N.ErrAdapterNotListed) {
+		if !s.isFiltering() || errors.Is(err, N.ErrAdapterNotListed) {
 			// The driver may list the adapter without another change of the IP interface.
 			return fmt.Errorf("failed to find the default adapter: %w", err)
 		}
@@ -747,12 +757,13 @@ func (s *SocksLocalRouter) switchToDefaultAdapter() error {
 		return nil
 	}
 
-	if s.filtered != nil && isSameAdapter(s.filtered, defaultAdapter, adapters) {
+	// A filter that could not be closed completely is still there, but its adapter may not be filtered any more.
+	if s.isFiltering() && isSameAdapter(s.filtered, defaultAdapter, adapters) {
 		// nothing has changed
 		return nil
 	}
 
-	// If this fails, the previous adapter is still filtered.
+	// If this fails, the filter is still running, and the proxies are still needed.
 	if err := s.closeFilter(); err != nil {
 		return fmt.Errorf("failed to close filter: %v", err)
 	}
